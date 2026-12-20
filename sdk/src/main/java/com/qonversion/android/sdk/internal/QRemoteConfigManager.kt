@@ -420,7 +420,7 @@ internal class QRemoteConfigManager @Inject constructor(
                 } else {
                     val remoteConfigs = baseRemoteConfigList.remoteConfigs.filter { contextKeys.contains(it.source.contextKey) }.toMutableList()
                     if (includeEmptyContextKey) {
-                        baseRemoteConfigList.remoteConfigs.find { it.source.contextKey?.isEmpty() == true }?.let {
+                        baseRemoteConfigList.remoteConfigForEmptyContextKey?.let {
                             remoteConfigs.add(it)
                         }
                     }
