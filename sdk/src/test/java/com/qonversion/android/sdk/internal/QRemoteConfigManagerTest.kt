@@ -5,6 +5,9 @@ import android.os.Looper
 import com.qonversion.android.sdk.dto.QFallbackObject
 import com.qonversion.android.sdk.dto.QRemoteConfig
 import com.qonversion.android.sdk.dto.QRemoteConfigList
+import com.qonversion.android.sdk.dto.QRemoteConfigurationAssignmentType
+import com.qonversion.android.sdk.dto.QRemoteConfigurationSource
+import com.qonversion.android.sdk.dto.QRemoteConfigurationSourceType
 import com.qonversion.android.sdk.dto.QonversionError
 import com.qonversion.android.sdk.dto.QonversionErrorCode
 import com.qonversion.android.sdk.getPrivateField
@@ -1090,6 +1093,52 @@ internal class QRemoteConfigManagerTest {
         // wrapper would have created a loading state had it cached anything)
         verify(exactly = 1) { listCallback.onSuccess(match { it.remoteConfigs == listOf(fallbackConfig) }) }
         assertEquals(false, loadingStates().containsKey("ctx"))
+    }
+
+    @Test
+    fun `filtered fallback includes the normalized default only when requested`() {
+        userStateProvider.stable = true
+        fun config(key: String) = QRemoteConfig(
+            payload = mapOf("marker" to key),
+            experiment = null,
+            sourceApi = QRemoteConfigurationSource(
+                id = "id-$key",
+                name = "name-$key",
+                assignmentType = QRemoteConfigurationAssignmentType.Auto,
+                type = QRemoteConfigurationSourceType.RemoteConfiguration,
+                contextKeyApi = key,
+            ),
+        )
+        val default = config("")
+        val named = config("no_key")
+        every { mockFallbacksService.obtainFallbackData() } returns QFallbackObject(
+            offerings = null,
+            productPermissions = null,
+            remoteConfigList = QRemoteConfigList(listOf(default, config("other"), named)),
+        )
+        every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
+            firstArg<QonversionEmptyCallback?>()?.onComplete()
+        }
+        every { mockRemoteConfigService.loadRemoteConfigs(any(), any(), any()) } answers {
+            thirdArg<QonversionRemoteConfigListCallback>().onError(
+                QonversionError(QonversionErrorCode.NetworkConnectionFailed),
+            )
+        }
+
+        fun checkList(keys: List<String>, includeDefault: Boolean, expected: List<QRemoteConfig>) {
+            val callback = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+            manager.loadRemoteConfigList(keys, includeDefault, callback)
+            shadowOf(Looper.getMainLooper()).idle()
+            verify(exactly = 1) { callback.onSuccess(QRemoteConfigList(expected)) }
+            verify(exactly = 0) { callback.onError(any()) }
+        }
+
+        checkList(listOf("no_key"), false, listOf(named))
+        checkList(listOf("no_key"), true, listOf(named, default))
+        checkList(emptyList(), true, listOf(default))
+        checkList(listOf("missing"), true, listOf(default))
+        verify(exactly = 4) { mockRemoteConfigService.loadRemoteConfigs(any(), any(), any()) }
+        assertTrue(loadingStates().isEmpty())
     }
 
     private fun listRequests() =
