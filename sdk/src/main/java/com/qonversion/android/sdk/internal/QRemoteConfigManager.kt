@@ -16,6 +16,7 @@ import com.qonversion.android.sdk.listeners.QonversionRemoteConfigCallback
 import com.qonversion.android.sdk.listeners.QonversionRemoteConfigListCallback
 import com.qonversion.android.sdk.listeners.QonversionRemoteConfigurationAttachCallback
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 private val EmptyContextKey: String? = null
@@ -56,7 +57,18 @@ internal class QRemoteConfigManager @Inject constructor(
         // outranks the static bundled fallback: a real user-specific
         // evaluation seconds old beats shipped-in-binary defaults.
         var retryBaseline: QRemoteConfig? = null
-    )
+    ) {
+        private var lastCachedRequest = 0L
+
+        // Only a successful response containing this key supersedes a previous
+        // load. The caller of each load still receives its own evaluation.
+        fun cache(config: QRemoteConfig, generation: Int, request: Long) {
+            if (request < lastCachedRequest) return
+            loadedConfig = config
+            this.generation = generation
+            lastCachedRequest = request
+        }
+    }
 
     internal class ListRequestData(
         val callback: QonversionRemoteConfigListCallback,
@@ -78,6 +90,7 @@ internal class QRemoteConfigManager @Inject constructor(
     // caller thread, so the cached fast paths reject stale values immediately
     // instead of waiting for the posted main-thread hop to drain.
     private val invalidationGeneration = AtomicInteger(0)
+    private val requestSequence = AtomicLong()
 
     fun handlePendingRequests() = postToMainThread {
         loadingStates.filter { it.value.callbacks.isNotEmpty() }
@@ -183,6 +196,7 @@ internal class QRemoteConfigManager @Inject constructor(
 
         userPropertiesManager.forceSendProperties(object : QonversionEmptyCallback {
             override fun onComplete() {
+                val request = requestSequence.incrementAndGet()
                 remoteConfigService.loadRemoteConfig(contextKey, object : QonversionRemoteConfigCallback {
                     override fun onSuccess(remoteConfig: QRemoteConfig) {
                         // A successful (or delivered-as-is) response always
@@ -190,8 +204,7 @@ internal class QRemoteConfigManager @Inject constructor(
                         loadingState.retryBaseline = null
                         val currentGeneration = invalidationGeneration.get()
                         if (currentGeneration == generationAtStart) {
-                            loadingState.loadedConfig = remoteConfig
-                            loadingState.generation = generationAtStart
+                            loadingState.cache(remoteConfig, generationAtStart, request)
                             fireToCallbacks(contextKey) { onSuccess(remoteConfig) }
                             return
                         }
@@ -375,6 +388,7 @@ internal class QRemoteConfigManager @Inject constructor(
         // Remembering loading states for the case of user change -
         // if it happens, we won't store remote configs for different user.
         val localLoadingStates = loadingStates
+        val request = requestSequence.incrementAndGet()
         val generationAtStart = invalidationGeneration.get()
         return object : QonversionRemoteConfigListCallback {
             override fun onSuccess(remoteConfigList: QRemoteConfigList) {
@@ -382,8 +396,7 @@ internal class QRemoteConfigManager @Inject constructor(
                     remoteConfigList.remoteConfigs.forEach { remoteConfig ->
                         val contextKey = remoteConfig.source.contextKey
                         val loadingState = localLoadingStates[contextKey] ?: LoadingState()
-                        loadingState.loadedConfig = remoteConfig
-                        loadingState.generation = generationAtStart
+                        loadingState.cache(remoteConfig, generationAtStart, request)
                         localLoadingStates[contextKey] = loadingState
                     }
                 }

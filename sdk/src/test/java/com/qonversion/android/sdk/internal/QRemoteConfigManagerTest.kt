@@ -775,6 +775,103 @@ internal class QRemoteConfigManagerTest {
         assertEquals(false, state?.isInProgress)
     }
 
+    private fun startOverlappingLoads() {
+        userStateProvider.stable = true
+        every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
+            firstArg<QonversionEmptyCallback?>()?.onComplete()
+        }
+    }
+
+    private fun evaluation(key: String?) = mockk<QRemoteConfig>(relaxed = true).also {
+        every { it.source.contextKey } returns key
+    }
+
+    private fun assertCached(key: String?, expected: QRemoteConfig) {
+        val read = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        manager.loadRemoteConfig(key, read)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { read.onSuccess(expected) }
+    }
+
+    @Test
+    fun `late list keeps the successor and still warms its other key`() {
+        startOverlappingLoads()
+        val loads = mutableListOf<QonversionRemoteConfigListCallback>()
+        every { mockRemoteConfigService.loadRemoteConfigs(capture(loads)) } just runs
+        val first = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        val second = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        manager.loadRemoteConfigList(first)
+        manager.loadRemoteConfigList(second)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val next = evaluation("ctx")
+        val neighbor = evaluation(null)
+        val original = QRemoteConfigList(listOf(evaluation("ctx"), neighbor))
+        val replacement = QRemoteConfigList(listOf(next))
+        loads[1].onSuccess(replacement)
+        loads[0].onSuccess(original)
+
+        verify(exactly = 1) { first.onSuccess(original) }
+        verify(exactly = 1) { second.onSuccess(replacement) }
+        assertCached("ctx", next)
+        assertCached(null, neighbor)
+        verify(exactly = 0) { mockRemoteConfigService.loadRemoteConfig(any(), any()) }
+    }
+
+    @Test
+    fun `late single delivers its evaluation without replacing the newer list value`() {
+        startOverlappingLoads()
+        val one = slot<QonversionRemoteConfigCallback>()
+        val list = slot<QonversionRemoteConfigListCallback>()
+        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(one)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfigs(capture(list)) } just runs
+        val first = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        manager.loadRemoteConfig("ctx", first)
+        manager.loadRemoteConfigList(mockk(relaxed = true))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val old = evaluation("ctx")
+        val next = evaluation("ctx")
+        list.captured.onSuccess(QRemoteConfigList(listOf(next)))
+        one.captured.onSuccess(old)
+
+        verify(exactly = 1) { first.onSuccess(old) }
+        assertCached("ctx", next)
+        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig("ctx", any()) }
+    }
+
+    @Test
+    fun `late list cannot replace a newer single even for the default key`() {
+        startOverlappingLoads()
+        val one = slot<QonversionRemoteConfigCallback>()
+        val list = slot<QonversionRemoteConfigListCallback>()
+        every { mockRemoteConfigService.loadRemoteConfig(null, capture(one)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfigs(capture(list)) } just runs
+        manager.loadRemoteConfigList(mockk(relaxed = true))
+        manager.loadRemoteConfig(null, mockk(relaxed = true))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val next = evaluation(null)
+        one.captured.onSuccess(next)
+        list.captured.onSuccess(QRemoteConfigList(listOf(evaluation(null))))
+        assertCached(null, next)
+        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig(null, any()) }
+    }
+
+    @Test
+    fun `failed newer list does not suppress a successful older evaluation`() {
+        startOverlappingLoads()
+        val loads = mutableListOf<QonversionRemoteConfigListCallback>()
+        every { mockRemoteConfigService.loadRemoteConfigs(capture(loads)) } just runs
+        repeat(2) { manager.loadRemoteConfigList(mockk(relaxed = true)) }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val only = evaluation("ctx")
+        loads[1].onError(QonversionError(QonversionErrorCode.Unknown))
+        loads[0].onSuccess(QRemoteConfigList(listOf(only)))
+        assertCached("ctx", only)
+    }
+
     @Test
     fun `attach invalidation prevents an in-flight list load from re-caching stale configs`() {
         // given - a list load is in flight when the attach lands (the map is
