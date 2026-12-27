@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Looper
 import com.android.billingclient.api.Purchase
 import com.qonversion.android.sdk.dto.QRemoteConfig
+import com.qonversion.android.sdk.dto.QRemoteConfigList
 import com.qonversion.android.sdk.dto.QonversionError
 import com.qonversion.android.sdk.dto.QonversionErrorCode
 import com.qonversion.android.sdk.internal.api.RequestTrigger
@@ -20,8 +21,10 @@ import com.qonversion.android.sdk.internal.storage.LaunchResultCacheWrapper
 import com.qonversion.android.sdk.internal.storage.PurchasesCache
 import com.qonversion.android.sdk.listeners.QonversionEmptyCallback
 import com.qonversion.android.sdk.listeners.QonversionRemoteConfigCallback
+import com.qonversion.android.sdk.listeners.QonversionRemoteConfigListCallback
 import io.mockk.*
 import java.util.Date
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -179,6 +182,82 @@ internal class QProductCenterManagerIdentifyContractTest {
     @Test
     fun `a read before main drains a background user switch cannot receive the old error`() =
         checkSwitch(Reply.BACKGROUND_ERROR)
+
+    @Test
+    fun `a single read at logout publication cannot seed the next cache with the old uid`() =
+        checkLogoutPublication(list = false)
+
+    @Test
+    fun `a list read at logout publication cannot seed the next cache with the old uid`() =
+        checkLogoutPublication(list = true)
+
+    private fun checkLogoutPublication(list: Boolean) {
+        val updated = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val manager = spyk(QRemoteConfigManager(QRemoteConfigService(mockRepository), mockk(relaxed = true)))
+        val properties = mockk<QUserPropertiesManager>()
+        every { properties.forceSendProperties(any()) } answers { firstArg<QonversionEmptyCallback?>()?.onComplete() }
+        manager.userPropertiesManager = properties
+        pcm = productCenter(manager)
+        manager.userStateProvider = pcm
+        val launch = slot<InitRequestData>()
+        val uid = slot<String>()
+        every { mockConfig.uid = capture(uid) } just runs
+        every { mockConfig.uid } answers { if (uid.isCaptured) uid.captured else "signed-in" }
+        every { mockIdentityManager.logoutIfNeeded() } returns true
+        every { mockUserInfoService.obtainUserId() } returns "anonymous"
+        every { mockRepository.init(capture(launch)) } just runs
+        every { manager.onUserUpdate() } answers {
+            callOriginal()
+            updated.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+
+        val loads = mutableListOf<String>()
+        val old = mockk<QRemoteConfig>(relaxed = true)
+        val fresh = mockk<QRemoteConfig>(relaxed = true)
+        every { old.source.contextKey } returns "offer"
+        every { fresh.source.contextKey } returns "offer"
+        fun evaluation(): QRemoteConfig {
+            loads.add(mockConfig.uid)
+            return if (loads.last() == "anonymous") fresh else old
+        }
+        every { mockRepository.remoteConfig("offer", any()) } answers {
+            lastArg<QonversionRemoteConfigCallback>().onSuccess(evaluation())
+        }
+        every { mockRepository.remoteConfigList(listOf("offer"), false, any()) } answers {
+            lastArg<QonversionRemoteConfigListCallback>().onSuccess(QRemoteConfigList(listOf(evaluation())))
+        }
+
+        val single = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val selection = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        val task = FutureTask<Unit> { pcm.logout() }
+        Thread(task).start()
+        val atPublication: Pair<String, Boolean>
+        try {
+            check(updated.await(10, TimeUnit.SECONDS))
+            atPublication = mockConfig.uid to pcm.isUserStable
+            if (list) manager.loadRemoteConfigList(listOf("offer"), false, selection)
+            else manager.loadRemoteConfig("offer", single)
+        } finally {
+            resume.countDown()
+            task.get(10, TimeUnit.SECONDS)
+        }
+        val earlyLoads = loads.toList()
+        pcm.checkEntitlements(mockk(relaxed = true))
+        assertEquals(RequestTrigger.Logout, launch.captured.requestTrigger)
+        launch.captured.callback!!.onSuccess(QLaunchResult("anonymous", Date(), offerings = null))
+        shadowOf(Looper.getMainLooper()).idle()
+        val cached = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        manager.loadRemoteConfig("offer", cached)
+        assertEquals(listOf("anonymous"), loads)
+        assertEquals("anonymous" to false, atPublication)
+        assertTrue(earlyLoads.isEmpty())
+        verify(exactly = 1) { cached.onSuccess(fresh) }
+        if (list) verify(exactly = 1) { selection.onSuccess(match { it.remoteConfigs.single() === fresh }) }
+        else verify(exactly = 1) { single.onSuccess(fresh) }
+        confirmVerified(cached, single, selection)
+    }
 
     private enum class Reply { NO_LOAD, DURING, OLD_FIRST, OLD_ERROR, NEW_FIRST, BACKGROUND, BACKGROUND_ERROR }
 

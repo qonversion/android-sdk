@@ -472,13 +472,12 @@ internal class QProductCenterManager internal constructor(
         val isLogoutNeeded = identityManager.logoutIfNeeded()
 
         if (isLogoutNeeded) {
-            remoteConfigManager.onUserUpdate()
             launchResultCache.clearPermissionsCache()
-
+            // Publish the empty Remote Config map only after installing the new uid.
+            // A concurrent reader must not populate that map with the signed-in user's data.
+            internalConfig.uid = userInfoService.obtainUserId()
             unhandledLogoutAvailable = true
-
-            val userId = userInfoService.obtainUserId()
-            internalConfig.uid = userId
+            remoteConfigManager.onUserUpdate()
         }
     }
 
