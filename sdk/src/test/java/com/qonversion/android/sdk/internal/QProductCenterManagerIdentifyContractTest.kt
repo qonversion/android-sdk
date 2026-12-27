@@ -2,6 +2,7 @@ package com.qonversion.android.sdk.internal
 
 import android.app.Application
 import android.os.Build
+import android.os.Looper
 import com.android.billingclient.api.Purchase
 import com.qonversion.android.sdk.dto.QRemoteConfig
 import com.qonversion.android.sdk.dto.QonversionError
@@ -21,6 +22,8 @@ import com.qonversion.android.sdk.listeners.QonversionEmptyCallback
 import com.qonversion.android.sdk.listeners.QonversionRemoteConfigCallback
 import io.mockk.*
 import java.util.Date
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -28,6 +31,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
@@ -168,7 +172,15 @@ internal class QProductCenterManagerIdentifyContractTest {
         confirmVerified(original, deferred)
     }
 
-    private enum class Reply { NO_LOAD, DURING, OLD_FIRST, OLD_ERROR, NEW_FIRST }
+    @Test
+    fun `a read before main drains a background user switch cannot receive the old result`() =
+        checkSwitch(Reply.BACKGROUND)
+
+    @Test
+    fun `a read before main drains a background user switch cannot receive the old error`() =
+        checkSwitch(Reply.BACKGROUND_ERROR)
+
+    private enum class Reply { NO_LOAD, DURING, OLD_FIRST, OLD_ERROR, NEW_FIRST, BACKGROUND, BACKGROUND_ERROR }
 
     private fun checkSwitch(order: Reply) {
         val gets = mutableListOf<QonversionRemoteConfigCallback>()
@@ -203,7 +215,9 @@ internal class QProductCenterManagerIdentifyContractTest {
         val initial = if (order == Reply.NO_LOAD) 0 else 1
         if (initial == 1) read("first")
         pcm.identify("new")
-        val deferred = order == Reply.NO_LOAD || order == Reply.DURING
+        val background = order == Reply.BACKGROUND || order == Reply.BACKGROUND_ERROR
+        val oldFails = order == Reply.OLD_ERROR || order == Reply.BACKGROUND_ERROR
+        val deferred = order == Reply.NO_LOAD || order == Reply.DURING || background
         if (deferred) {
             read("one")
             read("two")
@@ -212,13 +226,26 @@ internal class QProductCenterManagerIdentifyContractTest {
         if (order == Reply.DURING) gets.first().onSuccess(old)
         if (deferred) assertTrue(results.getValue("one").isEmpty() && results.getValue("two").isEmpty())
 
-        link.captured.onSuccess("uid_changed")
-        launch.captured.callback!!.onSuccess(QLaunchResult("uid_changed", Date(), offerings = null))
+        fun resolve() {
+            link.captured.onSuccess("uid_changed")
+            launch.captured.callback!!.onSuccess(QLaunchResult("uid_changed", Date(), offerings = null))
+        }
+        if (background) {
+            val task = FutureTask<Unit> { resolve() }
+            Thread(task).start()
+            task.get(10, TimeUnit.SECONDS)
+            assertTrue(pcm.isUserStable)
+            read("beforeDrain")
+            shadowOf(Looper.getMainLooper()).idle()
+        } else {
+            resolve()
+        }
         assertEquals(initial + (if (deferred) 1 else 0), gets.size)
         read("joined")
         assertEquals(initial + 1, gets.size)
-        if (order == Reply.OLD_FIRST) gets.first().onSuccess(old)
-        if (order == Reply.OLD_ERROR) gets.first().onError(error)
+        if (order == Reply.OLD_FIRST || order == Reply.BACKGROUND) gets.first().onSuccess(old)
+        if (oldFails) gets.first().onError(error)
+        if (background) assertTrue(results.getValue("beforeDrain").isEmpty())
         assertTrue(results.getValue("joined").isEmpty())
         gets.last().onSuccess(fresh)
         if (order == Reply.NEW_FIRST) gets.first().onSuccess(old)
@@ -227,7 +254,7 @@ internal class QProductCenterManagerIdentifyContractTest {
         assertEquals(initial + 1, gets.size)
         if (initial == 1) {
             val first = results.getValue("first").single()
-            assertSame(if (order == Reply.OLD_ERROR) error else old, first)
+            assertSame(if (oldFails) error else old, first)
         }
         for (name in results.keys - "first") {
             assertSame(fresh, results.getValue(name).single())

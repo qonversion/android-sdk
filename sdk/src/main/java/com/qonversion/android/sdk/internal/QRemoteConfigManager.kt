@@ -77,6 +77,8 @@ internal class QRemoteConfigManager @Inject constructor(
     )
 
     lateinit var userStateProvider: UserStateProvider
+    // Only the reference crosses threads. Map entries and their callbacks stay on main.
+    @Volatile
     private var loadingStates = mutableMapOf<String?, LoadingState>()
     // A read made during an identity transition belongs to the resolved user. It must
     // neither join an old GET nor disappear when onUserUpdate replaces loadingStates.
@@ -134,12 +136,10 @@ internal class QRemoteConfigManager @Inject constructor(
     fun invalidateRemoteConfigsCache() = invalidateOnAnyThread {}
 
     fun onUserUpdate() {
-        // Bump synchronously (see invalidateOnAnyThread) — the destructive
-        // map replacement still happens on main.
+        // A main-thread read can run before a posted reset. Publish a new, empty map
+        // synchronously, so it cannot join the previous user's in-flight GET.
+        loadingStates = mutableMapOf()
         invalidationGeneration.incrementAndGet()
-        postToMainThread {
-            loadingStates = mutableMapOf()
-        }
     }
 
     fun loadRemoteConfig(contextKey: String?, callback: QonversionRemoteConfigCallback?): Unit = postToMainThread {
@@ -154,7 +154,10 @@ internal class QRemoteConfigManager @Inject constructor(
             return
         }
 
-        loadingStates[contextKey]
+        // Use one map for this admission, including a re-entrant properties flush.
+        val states = loadingStates
+        val existing = states[contextKey]
+        existing
             ?.takeIf { it.generation == invalidationGeneration.get() }
             ?.loadedConfig
             ?.let { cached ->
@@ -165,7 +168,7 @@ internal class QRemoteConfigManager @Inject constructor(
                 // A retry resolved by a warm cache consumes its stashed
                 // baseline - a leftover stash must not resurface on a later,
                 // unrelated failure.
-                loadingStates[contextKey]?.retryBaseline = null
+                existing.retryBaseline = null
                 // Queued waiters can be stranded on a warm state: a list load
                 // may cache into a state whose own load never fires them (it
                 // completed elsewhere or was superseded). Serving only the
@@ -175,11 +178,11 @@ internal class QRemoteConfigManager @Inject constructor(
                 // belongs to that load). Dedup: a listener instance queued
                 // earlier and passed again as the direct callback must
                 // receive exactly one onSuccess per delivery.
-                val queued = loadingStates[contextKey]?.callbacks?.let { callbacks ->
+                val queued = existing.callbacks.let { callbacks ->
                     val snapshot = callbacks.toList()
                     callbacks.clear()
                     snapshot
-                }.orEmpty()
+                }
                 queued.forEach { it.onSuccess(cached) }
                 // Identity, not equals: a host listener with value semantics
                 // (data class) must not suppress a distinct caller.
@@ -189,8 +192,7 @@ internal class QRemoteConfigManager @Inject constructor(
                 return
             }
 
-        val loadingState = loadingStates[contextKey] ?: LoadingState()
-        loadingStates[contextKey] = loadingState
+        val loadingState = existing ?: LoadingState().also { states[contextKey] = it }
 
         loadingState.callbacks.addAll(readers)
         if (!loadingState.isInProgress) startLoad(contextKey, loadingState)
@@ -303,8 +305,9 @@ internal class QRemoteConfigManager @Inject constructor(
     ) = postToMainThread {
         val allKeys = if (includeEmptyContextKey) contextKeys + EmptyContextKey else contextKeys
         val currentGeneration = invalidationGeneration.get()
+        val states = loadingStates
         val cachedConfigs = allKeys.map { key ->
-            loadingStates[key]?.takeIf { it.generation == currentGeneration }?.loadedConfig
+            states[key]?.takeIf { it.generation == currentGeneration }?.loadedConfig
         }
         if (cachedConfigs.all { it != null }) {
             // Same as the single-key cache hit: flush pending properties so a
