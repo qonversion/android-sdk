@@ -10,20 +10,21 @@ import javax.inject.Inject
 internal class QRemoteConfigService @Inject constructor(
     private val repository: QRepository
 ) {
-    fun loadRemoteConfig(contextKey: String?, callback: QonversionRemoteConfigCallback) {
-        repository.remoteConfig(contextKey, callback)
+    fun loadRemoteConfig(uid: String, contextKey: String?, callback: QonversionRemoteConfigCallback) {
+        repository.remoteConfig(uid, contextKey, callback)
     }
 
-    fun loadRemoteConfigs(callback: QonversionRemoteConfigListCallback) {
-        repository.remoteConfigList(callback)
+    fun loadRemoteConfigs(uid: String, callback: QonversionRemoteConfigListCallback) {
+        repository.remoteConfigList(uid, callback)
     }
 
     fun loadRemoteConfigs(
+        uid: String,
         contextKeys: List<String>,
         includeEmptyContextKey: Boolean,
         callback: QonversionRemoteConfigListCallback
     ) {
-        repository.remoteConfigList(contextKeys, includeEmptyContextKey, callback)
+        repository.remoteConfigList(uid, contextKeys, includeEmptyContextKey, callback)
     }
 
     fun attachUserToExperiment(

@@ -129,7 +129,7 @@ internal class QProductCenterManager internal constructor(
     }
 
     fun launch(requestTrigger: RequestTrigger, callback: QonversionLaunchCallback? = null) {
-        val launchCallback: QonversionLaunchCallback = getLaunchCallback(callback)
+        val launchCallback: QonversionLaunchCallback = getLaunchCallback(requestTrigger, callback)
         launchError = null
         launchResultCache.resetSessionCache()
 
@@ -799,7 +799,13 @@ internal class QProductCenterManager internal constructor(
         }
     }
 
-    private fun getLaunchCallback(callback: QonversionLaunchCallback?): QonversionLaunchCallback {
+    private fun getLaunchCallback(
+        requestTrigger: RequestTrigger,
+        callback: QonversionLaunchCallback?
+    ): QonversionLaunchCallback {
+        val failDeferredSingles = if (requestTrigger == RequestTrigger.Identify) {
+            remoteConfigManager.identityRelaunchFailureHandler()
+        } else null
         return object : QonversionLaunchCallback {
             override fun onSuccess(launchResult: QLaunchResult) {
                 updateLaunchResult(launchResult)
@@ -824,6 +830,7 @@ internal class QProductCenterManager internal constructor(
 
             override fun onError(error: QonversionError) {
                 launchError = error
+                failDeferredSingles?.invoke(error)
 
                 handlePendingRequests(error)
 

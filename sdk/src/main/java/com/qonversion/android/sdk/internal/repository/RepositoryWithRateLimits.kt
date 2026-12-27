@@ -32,17 +32,18 @@ internal class RepositoryWithRateLimits(
         }
     }
 
-    override fun remoteConfig(contextKey: String?, callback: QonversionRemoteConfigCallback) {
+    override fun remoteConfig(uid: String, contextKey: String?, callback: QonversionRemoteConfigCallback) {
         withRateLimitCheck(
             RequestType.RemoteConfig,
             contextKey.hashCode(),
             { error -> callback.onError(error) }
         ) {
-            repository.remoteConfig(contextKey, callback)
+            repository.remoteConfig(uid, contextKey, callback)
         }
     }
 
     override fun remoteConfigList(
+        uid: String,
         contextKeys: List<String>,
         includeEmptyContextKey: Boolean,
         callback: QonversionRemoteConfigListCallback
@@ -52,17 +53,17 @@ internal class RepositoryWithRateLimits(
             contextKeys.hashCode(),
             { error -> callback.onError(error) }
         ) {
-            repository.remoteConfigList(contextKeys, includeEmptyContextKey, callback)
+            repository.remoteConfigList(uid, contextKeys, includeEmptyContextKey, callback)
         }
     }
 
-    override fun remoteConfigList(callback: QonversionRemoteConfigListCallback) {
+    override fun remoteConfigList(uid: String, callback: QonversionRemoteConfigListCallback) {
         withRateLimitCheck(
             RequestType.RemoteConfigList,
             0,
             { error -> callback.onError(error) }
         ) {
-            repository.remoteConfigList(callback)
+            repository.remoteConfigList(uid, callback)
         }
     }
 

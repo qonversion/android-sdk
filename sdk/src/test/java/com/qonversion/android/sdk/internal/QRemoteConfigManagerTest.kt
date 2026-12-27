@@ -50,7 +50,7 @@ internal class QRemoteConfigManagerTest {
     fun setUp() {
         clearAllMocks()
 
-        manager = QRemoteConfigManager(mockRemoteConfigService, mockFallbacksService)
+        manager = QRemoteConfigManager(mockRemoteConfigService, mockFallbacksService, mockk(relaxed = true))
         manager.userStateProvider = userStateProvider
         manager.userPropertiesManager = mockUserPropertiesManager
     }
@@ -346,7 +346,7 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -364,7 +364,7 @@ internal class QRemoteConfigManagerTest {
         // then - the stale evaluation is neither cached nor delivered; the
         // load is re-issued exactly once for the waiting callback
         verify(exactly = 0) { loadCallback.onSuccess(any()) }
-        verify(exactly = 2) { mockRemoteConfigService.loadRemoteConfig("ctx", any()) }
+        verify(exactly = 2) { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", any()) }
 
         // and the fresh response is delivered, cached, and the state settled
         val freshConfig = mockk<QRemoteConfig>(relaxed = true)
@@ -384,7 +384,7 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -399,7 +399,7 @@ internal class QRemoteConfigManagerTest {
 
         // then - the pre-attach evaluation is dropped and the load re-issued
         verify(exactly = 0) { loadCallback.onSuccess(any()) }
-        verify(exactly = 2) { mockRemoteConfigService.loadRemoteConfig("ctx", any()) }
+        verify(exactly = 2) { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", any()) }
     }
 
     @Test
@@ -408,10 +408,10 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         val listServiceCallback = slot<QonversionRemoteConfigListCallback>()
         every {
-            mockRemoteConfigService.loadRemoteConfigs(listOf("ctx"), false, capture(listServiceCallback))
+            mockRemoteConfigService.loadRemoteConfigs(any(), listOf("ctx"), false, capture(listServiceCallback))
         } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
@@ -436,7 +436,7 @@ internal class QRemoteConfigManagerTest {
         // single-key request was needed
         verify(exactly = 1) { loadCallback.onSuccess(warmConfig) }
         verify(exactly = 0) { loadCallback.onError(any()) }
-        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig("ctx", any()) }
+        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", any()) }
         assertEquals(0, loadingStates()["ctx"]?.callbacks?.size)
     }
 
@@ -446,7 +446,7 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -483,7 +483,7 @@ internal class QRemoteConfigManagerTest {
         )
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -511,7 +511,7 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val callbackA = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -543,7 +543,7 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -575,10 +575,10 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         val listServiceCallback = slot<QonversionRemoteConfigListCallback>()
         every {
-            mockRemoteConfigService.loadRemoteConfigs(listOf("ctx"), false, capture(listServiceCallback))
+            mockRemoteConfigService.loadRemoteConfigs(any(), listOf("ctx"), false, capture(listServiceCallback))
         } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
@@ -609,14 +609,13 @@ internal class QRemoteConfigManagerTest {
     }
 
     @Test
-    fun `a stash left by a user-change failure cannot resurface on a later failure`() {
-        // given - the superseded response arrives while the user is unstable,
-        // so the re-issue can only queue, and the identity change then fails -
-        // the one drain path that bypasses the response handlers
+    fun `an invalidated response during a user change leaves no retry baseline`() {
+        // The original evaluation belongs to its reader and cannot be retried
+        // via a queue that may later be served for another UID.
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -625,7 +624,10 @@ internal class QRemoteConfigManagerTest {
         manager.invalidateRemoteConfigsCache()
         shadowOf(Looper.getMainLooper()).idle()
         userStateProvider.stable = false
-        serviceCallbacks.first().onSuccess(mockk<QRemoteConfig>(relaxed = true))
+        val original = mockk<QRemoteConfig>(relaxed = true)
+        serviceCallbacks.first().onSuccess(original)
+        verify(exactly = 1) { loadCallback.onSuccess(original) }
+        assertTrue(pendingSingles().isEmpty())
         manager.userChangingRequestFailedWithError(QonversionError(QonversionErrorCode.BackendError))
         shadowOf(Looper.getMainLooper()).idle()
 
@@ -666,7 +668,7 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -680,7 +682,7 @@ internal class QRemoteConfigManagerTest {
         serviceCallbacks.first().onSuccess(mockk<QRemoteConfig>(relaxed = true))
 
         // then - the orphaned state must not fire a request nobody awaits
-        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig("ctx", any()) }
+        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", any()) }
     }
 
     @Test
@@ -718,7 +720,7 @@ internal class QRemoteConfigManagerTest {
         )
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallback = slot<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallback)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallback)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -742,7 +744,7 @@ internal class QRemoteConfigManagerTest {
         // given - a load with NO waiting callback is in flight
         userStateProvider.stable = true
         val serviceCallbacks = mutableListOf<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallbacks)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallbacks)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -757,7 +759,7 @@ internal class QRemoteConfigManagerTest {
 
         // then - no waiter means no retry; the superseded response is simply
         // not cached and the state is left refetchable
-        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig("ctx", any()) }
+        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", any()) }
         val state = loadingStates()["ctx"]
         assertNotNull(state)
         assertEquals(null, state?.loadedConfig)
@@ -786,7 +788,7 @@ internal class QRemoteConfigManagerTest {
     fun `late list keeps the successor and still warms its other key`() {
         startOverlappingLoads()
         val loads = mutableListOf<QonversionRemoteConfigListCallback>()
-        every { mockRemoteConfigService.loadRemoteConfigs(capture(loads)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfigs(any(), capture(loads)) } just runs
         val first = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
         val second = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
         manager.loadRemoteConfigList(first)
@@ -804,7 +806,7 @@ internal class QRemoteConfigManagerTest {
         verify(exactly = 1) { second.onSuccess(replacement) }
         assertCached("ctx", next)
         assertCached(null, neighbor)
-        verify(exactly = 0) { mockRemoteConfigService.loadRemoteConfig(any(), any()) }
+        verify(exactly = 0) { mockRemoteConfigService.loadRemoteConfig(any(), any(), any()) }
     }
 
     @Test
@@ -812,8 +814,8 @@ internal class QRemoteConfigManagerTest {
         startOverlappingLoads()
         val one = slot<QonversionRemoteConfigCallback>()
         val list = slot<QonversionRemoteConfigListCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(one)) } just runs
-        every { mockRemoteConfigService.loadRemoteConfigs(capture(list)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(one)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfigs(any(), capture(list)) } just runs
         val first = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         manager.loadRemoteConfig("ctx", first)
         manager.loadRemoteConfigList(mockk(relaxed = true))
@@ -826,7 +828,7 @@ internal class QRemoteConfigManagerTest {
 
         verify(exactly = 1) { first.onSuccess(old) }
         assertCached("ctx", next)
-        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig("ctx", any()) }
+        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", any()) }
     }
 
     @Test
@@ -834,8 +836,8 @@ internal class QRemoteConfigManagerTest {
         startOverlappingLoads()
         val one = slot<QonversionRemoteConfigCallback>()
         val list = slot<QonversionRemoteConfigListCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig(null, capture(one)) } just runs
-        every { mockRemoteConfigService.loadRemoteConfigs(capture(list)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), null, capture(one)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfigs(any(), capture(list)) } just runs
         manager.loadRemoteConfigList(mockk(relaxed = true))
         manager.loadRemoteConfig(null, mockk(relaxed = true))
         shadowOf(Looper.getMainLooper()).idle()
@@ -844,14 +846,14 @@ internal class QRemoteConfigManagerTest {
         one.captured.onSuccess(next)
         list.captured.onSuccess(QRemoteConfigList(listOf(evaluation(null))))
         assertCached(null, next)
-        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig(null, any()) }
+        verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig(any(), null, any()) }
     }
 
     @Test
     fun `failed newer list does not suppress a successful older evaluation`() {
         startOverlappingLoads()
         val loads = mutableListOf<QonversionRemoteConfigListCallback>()
-        every { mockRemoteConfigService.loadRemoteConfigs(capture(loads)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfigs(any(), capture(loads)) } just runs
         repeat(2) { manager.loadRemoteConfigList(mockk(relaxed = true)) }
         shadowOf(Looper.getMainLooper()).idle()
 
@@ -868,7 +870,7 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = true
         val listServiceCallback = slot<QonversionRemoteConfigListCallback>()
         every {
-            mockRemoteConfigService.loadRemoteConfigs(listOf("ctx"), false, capture(listServiceCallback))
+            mockRemoteConfigService.loadRemoteConfigs(any(), listOf("ctx"), false, capture(listServiceCallback))
         } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
@@ -966,8 +968,8 @@ internal class QRemoteConfigManagerTest {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
         val pendingResponses = ArrayDeque<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig(any(), any()) } answers {
-            pendingResponses.add(secondArg())
+        every { mockRemoteConfigService.loadRemoteConfig(any(), any(), any()) } answers {
+            pendingResponses.add(lastArg())
         }
         val config = mockk<QRemoteConfig>(relaxed = true)
         val errors = Collections.synchronizedList(mutableListOf<Throwable>())
@@ -1030,7 +1032,7 @@ internal class QRemoteConfigManagerTest {
         )
         val loadCallback = mockk<QonversionRemoteConfigCallback>(relaxed = true)
         val serviceCallback = slot<QonversionRemoteConfigCallback>()
-        every { mockRemoteConfigService.loadRemoteConfig("ctx", capture(serviceCallback)) } just runs
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(serviceCallback)) } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
@@ -1064,7 +1066,7 @@ internal class QRemoteConfigManagerTest {
         val listCallback = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
         val listServiceCallback = slot<QonversionRemoteConfigListCallback>()
         every {
-            mockRemoteConfigService.loadRemoteConfigs(listOf("ctx"), false, capture(listServiceCallback))
+            mockRemoteConfigService.loadRemoteConfigs(any(), listOf("ctx"), false, capture(listServiceCallback))
         } just runs
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
@@ -1105,8 +1107,8 @@ internal class QRemoteConfigManagerTest {
         every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
             firstArg<QonversionEmptyCallback?>()?.onComplete()
         }
-        every { mockRemoteConfigService.loadRemoteConfigs(any(), any(), any()) } answers {
-            thirdArg<QonversionRemoteConfigListCallback>().onError(
+        every { mockRemoteConfigService.loadRemoteConfigs(any(), any(), any(), any()) } answers {
+            lastArg<QonversionRemoteConfigListCallback>().onError(
                 QonversionError(QonversionErrorCode.NetworkConnectionFailed),
             )
         }
@@ -1123,7 +1125,7 @@ internal class QRemoteConfigManagerTest {
         checkList(listOf("no_key"), true, listOf(named, default))
         checkList(emptyList(), true, listOf(default))
         checkList(listOf("missing"), true, listOf(default))
-        verify(exactly = 4) { mockRemoteConfigService.loadRemoteConfigs(any(), any(), any()) }
+        verify(exactly = 4) { mockRemoteConfigService.loadRemoteConfigs(any(), any(), any(), any()) }
         assertTrue(loadingStates().isEmpty())
     }
 

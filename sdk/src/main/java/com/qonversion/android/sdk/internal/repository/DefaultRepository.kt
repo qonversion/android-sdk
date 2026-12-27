@@ -100,7 +100,7 @@ internal class DefaultRepository internal constructor(
         }
     }
 
-    override fun remoteConfig(contextKey: String?, callback: QonversionRemoteConfigCallback) {
+    override fun remoteConfig(uid: String, contextKey: String?, callback: QonversionRemoteConfigCallback) {
         api.remoteConfig(uid, contextKey).enqueue {
             onResponse = {
                 logger.debug("remoteConfigRequest - ${it.getLogMessage()}")
@@ -124,6 +124,7 @@ internal class DefaultRepository internal constructor(
     }
 
     override fun remoteConfigList(
+        uid: String,
         contextKeys: List<String>,
         includeEmptyContextKey: Boolean,
         callback: QonversionRemoteConfigListCallback
@@ -147,7 +148,7 @@ internal class DefaultRepository internal constructor(
         }
     }
 
-    override fun remoteConfigList(callback: QonversionRemoteConfigListCallback) {
+    override fun remoteConfigList(uid: String, callback: QonversionRemoteConfigListCallback) {
         api.remoteConfigList(uid).enqueue {
             onResponse = {
                 logger.debug("remoteConfigListRequest for all context keys - ${it.getLogMessage()}")
