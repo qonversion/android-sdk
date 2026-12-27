@@ -17,6 +17,7 @@ import com.qonversion.android.sdk.listeners.QonversionRemoteConfigListCallback
 import com.qonversion.android.sdk.listeners.QonversionRemoteConfigurationAttachCallback
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 
 private val EmptyContextKey: String? = null
@@ -57,7 +58,9 @@ internal class QRemoteConfigManager @Inject constructor(
         // including callers who join during the retry window — and it
         // outranks the static bundled fallback: a real user-specific
         // evaluation seconds old beats shipped-in-binary defaults.
-        var retryBaseline: QRemoteConfig? = null
+        var retryBaseline: QRemoteConfig? = null,
+        // A superseded response waits here for identity resolution, with its own readers.
+        var awaitingIdentity: PendingReads? = null
     ) {
         private var lastCachedRequest = 0L
 
@@ -71,7 +74,7 @@ internal class QRemoteConfigManager @Inject constructor(
         }
     }
 
-    internal class ListRequestData(
+    internal data class ListRequestData(
         val callback: QonversionRemoteConfigListCallback,
         val contextKeys: List<String>? = null,
         val includeEmptyContextKey: Boolean = false
@@ -80,15 +83,30 @@ internal class QRemoteConfigManager @Inject constructor(
     lateinit var userStateProvider: UserStateProvider
     // Publish the UID and its map together. A properties upload can delay a GET until
     // after the next user is installed. Both the GET and its callbacks keep this owner.
-    private class UserLoads(val uid: String) : LinkedHashMap<String?, LoadingState>()
+    private class UserLoads(val uid: String) : LinkedHashMap<String?, LoadingState>() {
+        // A GET that spans a failed Identify keeps that terminal decision even
+        // if another same-UID identity succeeds before its response arrives.
+        val identityFailureGeneration = AtomicLong()
+    }
 
     // Only the reference crosses threads. Map entries and their callbacks stay on main.
     @Volatile
     private var loadingStates = UserLoads(config.uid)
-    // A read made during an identity transition belongs to the resolved user. It must
-    // neither join an old GET nor disappear when onUserUpdate replaces loadingStates.
-    private var pendingSingles = mutableMapOf<String?, MutableList<QonversionRemoteConfigCallback>>()
-    private val listRequests = mutableListOf<ListRequestData>()
+    // Only the transition reference and its decision cross threads. Both kinds
+    // of readers move together on main, before any app callback can re-enter.
+    internal class ReadBatch {
+        val singles = mutableMapOf<String?, MutableList<QonversionRemoteConfigCallback>>()
+        val lists = mutableListOf<ListRequestData>()
+    }
+
+    internal class PendingReads(val sequence: Long, @Volatile var identityChange: Boolean = false) {
+        var batch = ReadBatch()
+        val error = AtomicReference<QonversionError?>()
+    }
+
+    private val identitySequence = AtomicLong()
+    @Volatile
+    private var pendingReads = PendingReads(identitySequence.incrementAndGet())
     lateinit var userPropertiesManager: QUserPropertiesManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -103,49 +121,117 @@ internal class QRemoteConfigManager @Inject constructor(
     private val requestSequence = AtomicLong()
 
     fun handlePendingRequests() = postToMainThread {
-        val singles = takePendingSingles()
-        singles.forEach { (key, callbacks) -> loadSingleOnMain(key, callbacks) }
-
-        // Snapshot then clear before handling: clearing stops stale requests being
-        // re-issued on every launch, and iterating the copy keeps a re-entrant add
-        // (when the user is still not stable) from mutating the list mid-iteration.
-        val pendingListRequests = listRequests.toList()
-        listRequests.clear()
-        pendingListRequests.forEach { requestData ->
-            requestData.contextKeys?.let {
-                loadRemoteConfigList(it, requestData.includeEmptyContextKey, requestData.callback)
-            } ?: run {
-                loadRemoteConfigList(requestData.callback)
-            }
+        val owner = pendingReads
+        val states = loadingStates
+        if (!userStateProvider.isUserStable) return@postToMainThread
+        val (batch, error) = synchronized(this) {
+            if (owner !== pendingReads || states !== loadingStates) return@postToMainThread
+            val failure = owner.error.get()
+            takePendingReads(owner, keepIdentityChange = failure != null) to failure
+        }
+        if (error != null) {
+            val completions = takeWaitingEvaluations(states, owner)
+            batch.fail(error)
+            completions.forEach { it() }
+        } else {
+            // A callback may start another transition. Every member of this
+            // batch was already admitted to the same resolved UID and map.
+            batch.singles.forEach { (key, callbacks) -> loadForUser(states, key, callbacks) }
+            batch.lists.forEach { loadListOnMain(it, states) }
+        }
+        states.entries.toList().forEach { (key, state) ->
+            if (state.awaitingIdentity != null) resumeInvalidatedLoad(states, key, state)
         }
     }
 
-    private fun takePendingSingles(): Map<String?, List<QonversionRemoteConfigCallback>> {
-        val pending = pendingSingles
-        pendingSingles = mutableMapOf()
-        return pending
+    @Synchronized
+    private fun takePendingReads(owner: PendingReads, keepIdentityChange: Boolean = false): ReadBatch {
+        if (pendingReads === owner) {
+            pendingReads = PendingReads(identitySequence.incrementAndGet(), keepIdentityChange && owner.identityChange)
+        }
+        val batch = owner.batch
+        owner.batch = ReadBatch()
+        return batch
     }
 
-    // A failed Identify launch makes the installed UID stable. Fail its deferred
-    // singles before normal launch replay, unless a newer transition owns them.
-    fun identityRelaunchFailureHandler(): (QonversionError) -> Unit {
-        val owner = loadingStates
-        return { error ->
+    // Only a real new identity/logout supersedes deferred readers. Already admitted
+    // GETs belong to UserLoads and are deliberately unaffected by this operation.
+    @Synchronized
+    fun beginIdentityChange(continuing: Boolean = false): IdentityTransition {
+        val previous = pendingReads
+        // A deferred Identify keeps its readers when dispatched. After a
+        // failure even the same ID starts a fresh attempt, including while
+        // the original failure is still in the main thread's message queue.
+        if (previous.error.get() != null || (previous.identityChange && !continuing)) {
+            pendingReads = PendingReads(identitySequence.incrementAndGet(), identityChange = true)
+            previous.error.compareAndSet(null, QonversionError(
+                QonversionErrorCode.LaunchError, "The identity change was superseded by another user operation"
+            ))
+            mainHandler.post { takePendingReads(previous).fail(previous.error.get()!!) }
+        } else {
+            // Initial-launch readers have no earlier Identify owner to supersede.
+            previous.identityChange = true
+        }
+        return IdentityTransition(pendingReads)
+    }
+
+    private fun ReadBatch.fail(error: QonversionError) {
+        singles.values.forEach { callbacks -> callbacks.forEach { it.onError(error) } }
+        lists.forEach { it.callback.onError(error) }
+    }
+
+    // Carry the owner through preliminary init, the link and its required
+    // relaunch. Only the relaunch runs against the newly published UID.
+    internal inner class IdentityTransition(private val owner: PendingReads) {
+        private val initial = loadingStates
+
+        fun prepareFailure(error: QonversionError): () -> Unit =
+            prepareFailedReads(owner, initial, error)
+
+        fun relaunchFailureHandler(): (QonversionError) -> Unit {
+            val states = loadingStates
+            return { error -> prepareFailedReads(owner, states, error).invoke() }
+        }
+    }
+
+    fun identityRelaunchFailureHandler(): (QonversionError) -> Unit =
+        IdentityTransition(pendingReads).relaunchFailureHandler()
+
+    fun userChangingRequestFailedWithError(error: QonversionError) =
+        identityRelaunchFailureHandler().invoke(error)
+
+    private fun prepareFailedReads(owner: PendingReads, states: UserLoads, error: QonversionError): () -> Unit {
+        synchronized(this) {
+            val firstFailure = owner.error.compareAndSet(null, error)
+            if (firstFailure && pendingReads === owner) states.identityFailureGeneration.incrementAndGet()
+        }
+        // Record the decision before host callbacks can retry, while preserving
+        // the order of entitlement, Remote Config and Identify notifications.
+        return {
             postToMainThread {
-                if (loadingStates === owner && userStateProvider.isUserStable) {
-                    userChangingRequestFailedWithError(error)
-                }
+                val completions = takeWaitingEvaluations(states, owner)
+                takePendingReads(owner, keepIdentityChange = true).fail(owner.error.get()!!)
+                completions.forEach { it() }
             }
         }
     }
 
-    fun userChangingRequestFailedWithError(error: QonversionError) = postToMainThread {
-        // Only deferred singles were waiting for this transition. Active GETs retain their
-        // callbacks and any retry baseline until their own response arrives.
-        loadingStates.values.forEach { if (!it.isInProgress) it.retryBaseline = null }
-        val pending = takePendingSingles()
-        pending.values.forEach { callbacks -> callbacks.forEach { it.onError(error) } }
-    }
+    private fun takeWaitingEvaluations(states: UserLoads, owner: PendingReads? = null): List<() -> Unit> =
+        states.values.filter {
+            val waitingOwner = it.awaitingIdentity
+            // A failed newer transition also resolves earlier suspended evaluations,
+            // but an old posted failure cannot consume waits created after it.
+            waitingOwner != null && (owner == null || waitingOwner.sequence <= owner.sequence)
+        }.map { state ->
+            val baseline = checkNotNull(state.retryBaseline)
+            state.awaitingIdentity = null
+            state.retryBaseline = null
+            state.isInProgress = false
+            val readers = state.callbacks.toList()
+            state.callbacks.clear()
+            val complete: () -> Unit = { readers.forEach { it.onSuccess(baseline) } }
+            complete
+        }
 
     // Public cache invalidation seam (DEV-1236 B4): marks every cached config
     // stale so the next load fetches a fresh evaluation. Non-destructive —
@@ -158,8 +244,10 @@ internal class QRemoteConfigManager @Inject constructor(
     fun onUserUpdate() {
         // A main-thread read can run before a posted reset. Publish a new, empty map
         // synchronously, so it cannot join the previous user's in-flight GET.
+        val previous = loadingStates
         loadingStates = UserLoads(config.uid)
         invalidationGeneration.incrementAndGet()
+        mainHandler.post { takeWaitingEvaluations(previous).forEach { it() } }
     }
 
     fun loadRemoteConfig(contextKey: String?, callback: QonversionRemoteConfigCallback?): Unit = postToMainThread {
@@ -167,15 +255,16 @@ internal class QRemoteConfigManager @Inject constructor(
     }
 
     private fun loadSingleOnMain(contextKey: String?, readers: List<QonversionRemoteConfigCallback>) {
-        val states = loadingStates
         if (!userStateProvider.isUserStable) {
             if (readers.isNotEmpty()) {
-                pendingSingles.getOrPut(contextKey) { mutableListOf() }.addAll(readers)
+                pendingReads.batch.singles.getOrPut(contextKey) { mutableListOf() }.addAll(readers)
             }
             return
         }
 
-        loadForUser(states, contextKey, readers)
+        // Stability may have changed while inspecting the provider. Snapshot the
+        // published UID/map only afterwards, never an old map from before the gate.
+        loadForUser(loadingStates, contextKey, readers)
     }
 
     private fun loadForUser(states: UserLoads, contextKey: String?, readers: List<QonversionRemoteConfigCallback>) {
@@ -192,6 +281,10 @@ internal class QRemoteConfigManager @Inject constructor(
                 // baseline - a leftover stash must not resurface on a later,
                 // unrelated failure.
                 existing.retryBaseline = null
+                if (existing.awaitingIdentity != null) {
+                    existing.awaitingIdentity = null
+                    existing.isInProgress = false
+                }
                 // Queued waiters can be stranded on a warm state: a list load
                 // may cache into a state whose own load never fires them (it
                 // completed elsewhere or was superseded). Serving only the
@@ -225,6 +318,7 @@ internal class QRemoteConfigManager @Inject constructor(
         loadingState.isInProgress = true
         loadingState.loadedConfig = null
         val generationAtStart = invalidationGeneration.get()
+        val identityFailureAtStart = states.identityFailureGeneration.get()
 
         userPropertiesManager.forceSendProperties(object : QonversionEmptyCallback {
             override fun onComplete() {
@@ -241,19 +335,14 @@ internal class QRemoteConfigManager @Inject constructor(
                             return
                         }
 
-                        // Retry only for the same stable user. A retry is part of this GET,
-                        // never a new admission to the next user's deferred queue. Keep
-                        // the original readers on the state, including late joiners. A
-                        // warm list may satisfy them without starting another GET.
-                        val stillCurrent = loadingStates === states && userStateProvider.isUserStable
-                        if (stillCurrent &&
-                            loadingState.callbacks.isNotEmpty() &&
-                            loadingState.reissuedForGeneration != currentGeneration
+                        val stable = userStateProvider.isUserStable
+                        if (loadingStates === states &&
+                            states.identityFailureGeneration.get() == identityFailureAtStart &&
+                            loadingState.callbacks.isNotEmpty()
                         ) {
-                            loadingState.reissuedForGeneration = currentGeneration
-                            loadingState.isInProgress = false
                             loadingState.retryBaseline = remoteConfig
-                            loadForUser(states, contextKey, emptyList())
+                            loadingState.awaitingIdentity = pendingReads
+                            if (stable) resumeInvalidatedLoad(states, contextKey, loadingState)
                             return
                         }
                         loadingState.fireToCallbacks { onSuccess(remoteConfig) }
@@ -293,58 +382,79 @@ internal class QRemoteConfigManager @Inject constructor(
         })
     }
 
+    private fun resumeInvalidatedLoad(states: UserLoads, key: String?, state: LoadingState) {
+        val stable = userStateProvider.isUserStable
+        if (loadingStates !== states) {
+            takeWaitingEvaluations(states).forEach { it() }
+            return
+        }
+        if (!stable) return
+        val generation = invalidationGeneration.get()
+        state.awaitingIdentity = null
+        if (state.callbacks.isNotEmpty() && state.reissuedForGeneration != generation) {
+            state.reissuedForGeneration = generation
+            state.isInProgress = false
+            loadForUser(states, key, emptyList())
+        } else {
+            val baseline = checkNotNull(state.retryBaseline)
+            state.retryBaseline = null
+            state.fireToCallbacks { onSuccess(baseline) }
+        }
+    }
+
     fun loadRemoteConfigList(
         contextKeys: List<String>,
         includeEmptyContextKey: Boolean,
         callback: QonversionRemoteConfigListCallback
     ) = postToMainThread {
-        val allKeys = if (includeEmptyContextKey) contextKeys + EmptyContextKey else contextKeys
-        val currentGeneration = invalidationGeneration.get()
-        val states = loadingStates
-        val cachedConfigs = allKeys.map { key ->
-            states[key]?.takeIf { it.generation == currentGeneration }?.loadedConfig
-        }
-        if (cachedConfigs.all { it != null }) {
-            // Same as the single-key cache hit: flush pending properties so a
-            // hit does not swallow them. Gated on stability (parity with iOS)
-            // so the flush cannot POST mid-identify to a switching uid.
-            if (userStateProvider.isUserStable) {
-                userPropertiesManager.forceSendProperties()
-            }
-            callback.onSuccess(QRemoteConfigList(cachedConfigs.filterNotNull()))
-            return@postToMainThread
-        }
-
-        if (!userStateProvider.isUserStable) {
-            listRequests.add(ListRequestData(callback, contextKeys, includeEmptyContextKey))
-            return@postToMainThread
-        }
-
-        userPropertiesManager.forceSendProperties(object : QonversionEmptyCallback {
-            override fun onComplete() {
-                remoteConfigService.loadRemoteConfigs(
-                    states.uid,
-                    contextKeys,
-                    includeEmptyContextKey,
-                    getRemoteConfigListCallbackWrapper(states, contextKeys, includeEmptyContextKey, callback),
-                )
-            }
-        })
+        loadListOnMain(ListRequestData(callback, contextKeys, includeEmptyContextKey))
     }
 
     fun loadRemoteConfigList(callback: QonversionRemoteConfigListCallback) = postToMainThread {
-        val states = loadingStates
-        if (!userStateProvider.isUserStable) {
-            listRequests.add(ListRequestData(callback))
-            return@postToMainThread
-        }
+        loadListOnMain(ListRequestData(callback))
+    }
 
+    private fun cachedSelection(
+        states: UserLoads,
+        request: ListRequestData,
+        allowCache: Boolean
+    ): QRemoteConfigList? {
+        val selected = request.contextKeys?.takeIf {
+            allowCache || (it.isEmpty() && !request.includeEmptyContextKey)
+        } ?: return null
+        val keys = if (request.includeEmptyContextKey) selected + EmptyContextKey else selected
+        val generation = invalidationGeneration.get()
+        val cached = keys.mapNotNull { key ->
+            states[key]?.takeIf { it.generation == generation }?.loadedConfig
+        }
+        return if (cached.size == keys.size) QRemoteConfigList(cached) else null
+    }
+
+    private fun loadListOnMain(request: ListRequestData, resolved: UserLoads? = null) {
+        val stable = resolved != null || userStateProvider.isUserStable
+        val states = resolved ?: loadingStates
+        val owner = pendingReads
+        val (callback, contextKeys, includeDefault) = request
+        // Preserve the warm-list fast path during ordinary launches, but never
+        // read the previous user's cache while Identify or Logout is pending.
+        val cached = cachedSelection(states, request, allowCache = stable || !owner.identityChange)
+        if (cached != null) {
+            if (stable) userPropertiesManager.forceSendProperties()
+            callback.onSuccess(cached)
+            return
+        }
+        if (!stable) {
+            owner.batch.lists.add(request)
+            return
+        }
         userPropertiesManager.forceSendProperties(object : QonversionEmptyCallback {
             override fun onComplete() {
-                remoteConfigService.loadRemoteConfigs(
-                    states.uid,
-                    getRemoteConfigListCallbackWrapper(states, null, true, callback)
-                )
+                val wrapper = getRemoteConfigListCallbackWrapper(states, contextKeys, includeDefault, callback)
+                if (contextKeys == null) {
+                    remoteConfigService.loadRemoteConfigs(states.uid, wrapper)
+                } else {
+                    remoteConfigService.loadRemoteConfigs(states.uid, contextKeys, includeDefault, wrapper)
+                }
             }
         })
     }

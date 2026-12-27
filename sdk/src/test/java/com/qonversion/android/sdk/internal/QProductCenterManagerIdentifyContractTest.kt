@@ -24,6 +24,7 @@ import com.qonversion.android.sdk.internal.services.QUserInfoService
 import com.qonversion.android.sdk.internal.storage.LaunchResultCacheWrapper
 import com.qonversion.android.sdk.internal.storage.PurchasesCache
 import com.qonversion.android.sdk.listeners.QonversionEmptyCallback
+import com.qonversion.android.sdk.listeners.QonversionEntitlementsCallback
 import com.qonversion.android.sdk.listeners.QonversionRemoteConfigCallback
 import com.qonversion.android.sdk.listeners.QonversionRemoteConfigListCallback
 import com.qonversion.android.sdk.listeners.QonversionUserCallback
@@ -93,8 +94,10 @@ internal class QProductCenterManagerIdentifyContractTest {
 
         // isLaunchingFinished := sessionLaunchResult != null. Set it so
         // identify() takes the synchronous fast path (no init → identify).
-        val launchResult = QLaunchResult("uid_initial", Date(), offerings = null)
-        every { mockLaunchResultCacheWrapper.sessionLaunchResult } returns launchResult
+        var launchResult: QLaunchResult? = QLaunchResult("uid_initial", Date(), offerings = null)
+        every { mockLaunchResultCacheWrapper.sessionLaunchResult } answers { launchResult }
+        every { mockLaunchResultCacheWrapper.resetSessionCache() } answers { launchResult = null }
+        every { mockLaunchResultCacheWrapper.save(any()) } answers { launchResult = firstArg() }
 
         // Force kids-mode so launch() skips AdvertisingProvider, which
         // would otherwise spin up a background Thread and break the
@@ -335,13 +338,544 @@ internal class QProductCenterManagerIdentifyContractTest {
             val fresh = mockk<QRemoteConfig>()
             gets.last().onSuccess(fresh)
             verify(exactly = 1) { afterLogout.onSuccess(fresh) }
-            verify(exactly = 1) { deferred.onSuccess(fresh) }
+            verify(exactly = 1) { deferred.onError(failure) }
             confirmVerified(afterLogout)
         } else {
             verify(exactly = 1) { deferred.onError(failure) }
         }
         verify(exactly = 1) { original.onSuccess(old) }
         confirmVerified(identity, original, deferred)
+    }
+
+    /** A real PCM + RC manager, with only synthetic IO and a faithful session cache. */
+    private inner class IdentityFixture {
+        var uid = "uid_initial"
+        var session: QLaunchResult? = QLaunchResult(uid, Date(), offerings = null)
+        val links = mutableMapOf<String, IdentityManagerCallback>()
+        val launches = mutableListOf<InitRequestData>()
+        val gets = mutableListOf<Pair<String, QonversionRemoteConfigCallback>>()
+        val manager: QRemoteConfigManager
+
+        init {
+            every { mockConfig.uid } answers { uid }
+            every { mockConfig.uid = any() } answers { uid = firstArg() }
+            every { mockUserInfoService.obtainUserId() } answers { uid }
+            every { mockLaunchResultCacheWrapper.sessionLaunchResult } answers { session }
+            every { mockLaunchResultCacheWrapper.resetSessionCache() } answers { session = null }
+            every { mockLaunchResultCacheWrapper.save(any()) } answers { session = firstArg() }
+            every { mockIdentityManager.identify(any(), any()) } answers { links[firstArg()] = secondArg() }
+            every { mockRepository.init(capture(launches)) } just runs
+            every { mockRepository.remoteConfig(any(), "offer", any()) } answers {
+                gets.add(firstArg<String>() to lastArg())
+                Unit
+            }
+            val properties = mockk<QUserPropertiesManager>()
+            every { properties.forceSendProperties(any()) } answers { firstArg<QonversionEmptyCallback?>()?.onComplete() }
+            manager = spyk(QRemoteConfigManager(QRemoteConfigService(mockRepository), mockk(relaxed = true), mockConfig))
+            manager.userPropertiesManager = properties
+            pcm = productCenter(manager)
+            manager.userStateProvider = pcm
+        }
+
+        fun launchSuccess() = launches.last().callback!!.onSuccess(QLaunchResult(uid, Date(), offerings = null))
+        fun read(callback: QonversionRemoteConfigCallback) = manager.loadRemoteConfig("offer", callback)
+    }
+
+    @Test
+    fun `inline identify relaunch rejection preserves the error for queued entitlements and reads`() {
+        val fixture = IdentityFixture()
+        val error = QonversionError(QonversionErrorCode.ApiRateLimitExceeded)
+        val identity = mockk<QonversionUserCallback>(relaxed = true)
+        val entitlements = mockk<QonversionEntitlementsCallback>(relaxed = true)
+        val reader = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        // The repository rate limiter can reject init before launch returns.
+        every { mockRepository.init(any()) } answers {
+            firstArg<InitRequestData>().callback!!.onError(error)
+        }
+        pcm.identify("first", identity)
+        pcm.checkEntitlements(entitlements)
+        fixture.read(reader)
+        fixture.links.getValue("first").onSuccess("uid_first")
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { reader.onError(refEq(error)) }
+        verify(exactly = 1) { identity.onError(refEq(error)) }
+        verify(exactly = 1) { entitlements.onError(refEq(error)) }
+        confirmVerified(reader, identity, entitlements)
+        assertTrue(fixture.gets.isEmpty())
+    }
+
+    @Test
+    fun `an initial launch reader survives the first deferred identify`() {
+        val fixture = IdentityFixture()
+        val reader = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        fixture.session = null
+        fixture.read(reader)
+        pcm.identify("first")
+        pcm.launch(RequestTrigger.Init)
+        fixture.launchSuccess()
+        fixture.links.getValue("first").onSuccess(fixture.uid)
+        shadowOf(Looper.getMainLooper()).idle()
+        val fresh = mockk<QRemoteConfig>()
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { reader.onSuccess(fresh) }
+        confirmVerified(reader)
+    }
+
+    @Test
+    fun `single reads inside identify UID and map publication wait for the new launch`() =
+        checkIdentifyPublication(ReadKind.SINGLE)
+
+    @Test
+    fun `selected cached lists inside identify UID and map publication wait for the new launch`() =
+        checkIdentifyPublication(ReadKind.SELECTED)
+
+    @Test
+    fun `full lists inside identify UID and map publication wait for the new launch`() =
+        checkIdentifyPublication(ReadKind.ALL)
+
+    private fun checkIdentifyPublication(kind: ReadKind) {
+        val fixture = IdentityFixture()
+        val manager = fixture.manager
+        val old = mockk<QRemoteConfig>(relaxed = true)
+        every { old.source.contextKey } returns "offer"
+        fixture.read(mockk(relaxed = true))
+        fixture.gets.single().second.onSuccess(old)
+        val replies = mutableListOf<QRemoteConfig>()
+        var publications = 0
+        val listGets = mutableListOf<Pair<String, QonversionRemoteConfigListCallback>>()
+        every { mockRepository.remoteConfigList(any(), listOf("offer"), false, any()) } answers {
+            listGets.add(firstArg<String>() to lastArg())
+            Unit
+        }
+        every { mockRepository.remoteConfigList(any(), any<QonversionRemoteConfigListCallback>()) } answers {
+            listGets.add(firstArg<String>() to lastArg())
+            Unit
+        }
+        fun readDuringPublication() {
+            publications++
+            assertTrue("The UID/map is still being published", !pcm.isUserStable)
+            val callback = object : QonversionRemoteConfigCallback {
+                override fun onSuccess(remoteConfig: QRemoteConfig) { replies.add(remoteConfig) }
+                override fun onError(error: QonversionError) { throw AssertionError(error) }
+            }
+            val listCallback = object : QonversionRemoteConfigListCallback {
+                override fun onSuccess(remoteConfigList: QRemoteConfigList) { replies.addAll(remoteConfigList.remoteConfigs) }
+                override fun onError(error: QonversionError) { throw AssertionError(error) }
+            }
+            when (kind) {
+                ReadKind.SINGLE -> manager.loadRemoteConfig("offer", callback)
+                ReadKind.SELECTED -> manager.loadRemoteConfigList(listOf("offer"), false, listCallback)
+                ReadKind.ALL -> manager.loadRemoteConfigList(listCallback)
+            }
+            assertTrue(replies.isEmpty())
+            assertEquals(1, fixture.gets.size)
+            assertTrue(listGets.isEmpty())
+        }
+        every { mockConfig.uid = any() } answers {
+            readDuringPublication() // The previous map is warm and the old UID is still installed.
+            fixture.uid = firstArg()
+        }
+        every { manager.onUserUpdate() } answers {
+            callOriginal()
+            readDuringPublication() // The new map is visible, but launch has not reset the session yet.
+        }
+        pcm.identify("next")
+        fixture.links.getValue("next").onSuccess("uid_next")
+        assertEquals(2, publications)
+        assertTrue(replies.isEmpty())
+        assertTrue(!pcm.isUserStable)
+        fixture.launchSuccess()
+        val fresh = mockk<QRemoteConfig>(relaxed = true)
+        every { fresh.source.contextKey } returns "offer"
+        if (kind == ReadKind.SINGLE) {
+            assertEquals(listOf("uid_initial", "uid_next"), fixture.gets.map { it.first })
+            fixture.gets.last().second.onSuccess(fresh)
+        } else {
+            assertEquals(listOf("uid_next", "uid_next"), listGets.map { it.first })
+            listGets.forEach { it.second.onSuccess(QRemoteConfigList(listOf(fresh))) }
+        }
+        assertEquals(listOf(fresh, fresh), replies)
+    }
+
+    @Test
+    fun `a same ID retry before the posted failure owns its new reads`() = checkSameIdRetry(worker = true)
+
+    @Test
+    fun `a same ID retry from an entitlement callback owns its new reads`() = checkSameIdRetry(worker = false)
+
+    private fun checkSameIdRetry(worker: Boolean) {
+        val fixture = IdentityFixture()
+        val previous = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val entitlements = mockk<QonversionEntitlementsCallback>(relaxed = true)
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        val firstIdentity = mockk<QonversionUserCallback>(relaxed = true)
+        val secondIdentity = mockk<QonversionUserCallback>(relaxed = true)
+        fun retry() {
+            pcm.identify("same", secondIdentity)
+            fixture.read(next)
+        }
+        pcm.identify("same", firstIdentity)
+        fixture.read(previous)
+        val first = fixture.links.getValue("same")
+        if (worker) {
+            val task = FutureTask<Unit> { first.onError(error) }
+            Thread(task).start()
+            task.get(10, TimeUnit.SECONDS)
+            retry()
+        } else {
+            every { entitlements.onError(refEq(error)) } answers { retry() }
+            pcm.checkEntitlements(entitlements)
+            first.onError(error)
+        }
+        assertTrue(fixture.links.getValue("same") !== first)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { previous.onError(refEq(error)) }
+        verify(exactly = 0) { next.onError(any()) }
+        fixture.links.getValue("same").onSuccess(fixture.uid)
+        val fresh = mockk<QRemoteConfig>()
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { next.onSuccess(fresh) }
+        verify(exactly = 1) { firstIdentity.onError(refEq(error)) }
+        verify(exactly = 1) { secondIdentity.onSuccess(any()) }
+        confirmVerified(previous, next, firstIdentity, secondIdentity)
+    }
+
+    @Test
+    fun `a failed preliminary init completes its identify callback and queued reads once`() {
+        val fixture = IdentityFixture()
+        pcm.identify("first")
+        fixture.links.getValue("first").onSuccess("uid_first")
+        fixture.launches.single().callback!!.onError(QonversionError(QonversionErrorCode.BackendError))
+        val retry = mockk<QonversionUserCallback>(relaxed = true)
+        val reader = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val list = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        val error = QonversionError(QonversionErrorCode.NetworkConnectionFailed)
+        pcm.identify("second", retry)
+        fixture.read(reader)
+        fixture.manager.loadRemoteConfigList(list)
+        assertEquals(2, fixture.launches.size)
+        fixture.launches.last().callback!!.onError(error)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { reader.onError(refEq(error)) }
+        verify(exactly = 1) { list.onError(refEq(error)) }
+        verify(exactly = 1) { retry.onError(refEq(error)) }
+        confirmVerified(reader, list, retry)
+        assertTrue(fixture.gets.isEmpty())
+        assertTrue("second" !in fixture.links)
+    }
+
+    @Test
+    fun `a new identify preserves the posted original launch failure and owns reentrant readers`() {
+        val fixture = IdentityFixture()
+        val firstResults = mutableListOf<Any>()
+        val reentrant = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        pcm.identify("first")
+        fixture.read(object : QonversionRemoteConfigCallback {
+            override fun onSuccess(remoteConfig: QRemoteConfig) { firstResults.add(remoteConfig) }
+            override fun onError(error: QonversionError) {
+                firstResults.add(error)
+                fixture.read(reentrant)
+            }
+        })
+        fixture.links.getValue("first").onSuccess("uid_first")
+        val error = QonversionError(QonversionErrorCode.BackendError, "original launch")
+        val failedLaunch = fixture.launches.single().callback!!
+        val task = FutureTask<Unit> { failedLaunch.onError(error) }
+        Thread(task).start()
+        task.get(10, TimeUnit.SECONDS)
+        pcm.identify("second")
+        fixture.read(next)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf(error), firstResults)
+        assertTrue(fixture.gets.isEmpty())
+        fixture.launchSuccess() // The preliminary init required after a launch error.
+        fixture.links.getValue("second").onSuccess("uid_second")
+        fixture.launchSuccess()
+        assertEquals(listOf("uid_second"), fixture.gets.map { it.first })
+        val fresh = mockk<QRemoteConfig>()
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { next.onSuccess(fresh) }
+        verify(exactly = 1) { reentrant.onSuccess(fresh) }
+        confirmVerified(next, reentrant)
+        assertEquals(listOf(error), firstResults)
+    }
+
+    @Test
+    fun `a new identify terminates superseded deferred readers when no result is known`() {
+        val fixture = IdentityFixture()
+        val previous = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        pcm.identify("first")
+        fixture.read(previous)
+        pcm.identify("second")
+        fixture.read(next)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { previous.onError(match { it.code == QonversionErrorCode.LaunchError }) }
+        fixture.links.getValue("second").onSuccess("uid_second")
+        fixture.launchSuccess()
+        val fresh = mockk<QRemoteConfig>()
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { next.onSuccess(fresh) }
+        confirmVerified(previous, next)
+    }
+
+    @Test
+    fun `real logout terminates superseded deferred readers without a known failure`() {
+        val fixture = IdentityFixture()
+        val previous = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        pcm.identify("first")
+        fixture.read(previous)
+        fixture.links.getValue("first").onSuccess("uid_first")
+        every { mockIdentityManager.logoutIfNeeded() } answers {
+            fixture.uid = "anonymous"
+            true
+        }
+        pcm.logout()
+        fixture.read(next)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { previous.onError(match { it.code == QonversionErrorCode.LaunchError }) }
+        fixture.launchSuccess() // The previous launch advances the already queued logout.
+        assertEquals(RequestTrigger.Logout, fixture.launches.last().requestTrigger)
+        fixture.launchSuccess()
+        assertEquals(listOf("anonymous"), fixture.gets.map { it.first })
+        val fresh = mockk<QRemoteConfig>()
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { next.onSuccess(fresh) }
+        confirmVerified(previous, next)
+    }
+
+    @Test
+    fun `superseded selected and full lists cannot follow a logout to the anonymous user`() =
+        checkSupersededLists(postedFailure = false)
+
+    @Test
+    fun `posted relaunch failure belongs only to its own selected and full lists`() =
+        checkSupersededLists(postedFailure = true)
+
+    private fun checkSupersededLists(postedFailure: Boolean) {
+        val fixture = IdentityFixture()
+        val selected = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        val all = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        val next = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        val replies = mutableListOf<QonversionRemoteConfigListCallback>()
+        every { mockRepository.remoteConfigList("anonymous", capture(replies)) } just runs
+        pcm.identify("first")
+        fixture.manager.loadRemoteConfigList(listOf("offer"), false, selected)
+        fixture.links.getValue("first").onSuccess("uid_first")
+        fixture.manager.loadRemoteConfigList(all)
+        val error = QonversionError(QonversionErrorCode.NetworkConnectionFailed)
+        if (postedFailure) {
+            val task = FutureTask<Unit> { fixture.launches.single().callback!!.onError(error) }
+            Thread(task).start()
+            task.get(10, TimeUnit.SECONDS)
+        }
+        every { mockIdentityManager.logoutIfNeeded() } answers {
+            fixture.uid = "anonymous"
+            true
+        }
+        pcm.logout()
+        fixture.manager.loadRemoteConfigList(next)
+        shadowOf(Looper.getMainLooper()).idle()
+        for (reader in listOf(selected, all)) {
+            verify(exactly = 1) {
+                reader.onError(match { if (postedFailure) it === error else it.code == QonversionErrorCode.LaunchError })
+            }
+        }
+        if (postedFailure) pcm.checkEntitlements(mockk(relaxed = true)) else fixture.launchSuccess()
+        assertEquals(RequestTrigger.Logout, fixture.launches.last().requestTrigger)
+        fixture.launchSuccess()
+        val result = QRemoteConfigList(emptyList())
+        replies.single().onSuccess(result)
+        verify(exactly = 1) { next.onSuccess(result) }
+        confirmVerified(selected, all, next)
+    }
+
+    @Test
+    fun `a reentrant identify from the first replay callback cannot transfer a resolved list`() {
+        val fixture = IdentityFixture()
+        val list = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        val replies = mutableListOf<QonversionRemoteConfigListCallback>()
+        every { mockRepository.remoteConfigList("uid_initial", capture(replies)) } just runs
+        every { mockRepository.remoteConfig(any(), "offer", any()) } answers {
+            lastArg<QonversionRemoteConfigCallback>().onSuccess(mockk(relaxed = true))
+        }
+        pcm.identify("first")
+        fixture.read(object : QonversionRemoteConfigCallback {
+            override fun onSuccess(remoteConfig: QRemoteConfig) = pcm.identify("second")
+            override fun onError(error: QonversionError) { throw AssertionError(error) }
+        })
+        fixture.manager.loadRemoteConfigList(list)
+        fixture.links.getValue("first").onSuccess(fixture.uid)
+        assertTrue(fixture.links.containsKey("second"))
+        val result = QRemoteConfigList(emptyList())
+        replies.single().onSuccess(result)
+        verify(exactly = 1) { list.onSuccess(result) }
+        confirmVerified(list)
+    }
+
+    @Test
+    fun `an older identify resolving late binds its relaunch failure to its own deferred readers`() {
+        val fixture = IdentityFixture()
+        val previous = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        pcm.identify("first")
+        fixture.read(previous)
+        pcm.identify("second")
+        fixture.read(next)
+        fixture.links.getValue("first").onSuccess("uid_first")
+        fixture.launches.last().callback!!.onError(QonversionError(QonversionErrorCode.BackendError))
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { previous.onError(match { it.code == QonversionErrorCode.LaunchError }) }
+        verify(exactly = 0) { next.onError(any()) }
+        fixture.links.getValue("second").onSuccess("uid_second")
+        fixture.launchSuccess()
+        assertEquals(listOf("uid_second"), fixture.gets.map { it.first })
+        val fresh = mockk<QRemoteConfig>()
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { next.onSuccess(fresh) }
+        confirmVerified(previous, next)
+    }
+
+    @Test
+    fun `logout without a UID change does not supersede Identify readers`() {
+        val fixture = IdentityFixture()
+        val reader = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        pcm.identify("first")
+        fixture.read(reader)
+        fixture.links.getValue("first").onSuccess("uid_first")
+        every { mockIdentityManager.logoutIfNeeded() } returns false
+        pcm.logout()
+        shadowOf(Looper.getMainLooper()).idle()
+        fixture.launchSuccess()
+        val fresh = mockk<QRemoteConfig>()
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { reader.onSuccess(fresh) }
+        confirmVerified(reader)
+    }
+
+    @Test
+    fun `same UID identify retries an explicitly invalidated GET after identity resolves`() =
+        checkInvalidationResolution(changedUid = false, responseFirst = true)
+
+    @Test
+    fun `same UID identify retries an explicitly invalidated GET arriving after resolution`() =
+        checkInvalidationResolution(changedUid = false, responseFirst = false)
+
+    @Test
+    fun `changed UID returns the original invalidated evaluation only to its own readers`() =
+        checkInvalidationResolution(changedUid = true, responseFirst = true)
+
+    @Test
+    fun `changed UID does not retry the late invalidated evaluation for the new user`() =
+        checkInvalidationResolution(changedUid = true, responseFirst = false)
+
+    private fun checkInvalidationResolution(changedUid: Boolean, responseFirst: Boolean) {
+        val fixture = IdentityFixture()
+        val original = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val deferred = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val baseline = mockk<QRemoteConfig>()
+        val fresh = mockk<QRemoteConfig>()
+        fixture.read(original)
+        fixture.manager.invalidateRemoteConfigsCache()
+        pcm.identify("next")
+        fixture.read(deferred)
+        if (responseFirst) {
+            fixture.gets.first().second.onSuccess(baseline)
+            verify(exactly = 0) { original.onSuccess(any()) }
+        }
+        fixture.links.getValue("next").onSuccess(if (changedUid) "uid_next" else fixture.uid)
+        if (changedUid) fixture.launchSuccess()
+        if (!responseFirst) fixture.gets.first().second.onSuccess(baseline)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("uid_initial", if (changedUid) "uid_next" else "uid_initial"), fixture.gets.map { it.first })
+        fixture.gets.last().second.onSuccess(fresh)
+        verify(exactly = 1) { original.onSuccess(if (changedUid) baseline else fresh) }
+        verify(exactly = 1) { deferred.onSuccess(fresh) }
+        confirmVerified(original, deferred)
+    }
+
+    @Test
+    fun `failure of a superseding identify also settles an earlier suspended GET`() {
+        val fixture = IdentityFixture()
+        val original = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val baseline = mockk<QRemoteConfig>()
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        fixture.read(original)
+        fixture.manager.invalidateRemoteConfigsCache()
+        pcm.identify("first")
+        fixture.gets.single().second.onSuccess(baseline)
+        pcm.identify("second")
+        fixture.read(next)
+        fixture.links.getValue("second").onError(error)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { original.onSuccess(baseline) }
+        verify(exactly = 1) { next.onError(error) }
+        confirmVerified(original, next)
+    }
+
+    @Test
+    fun `an Identify failure remains terminal for its original GET after the same UID recovers`() {
+        val fixture = IdentityFixture()
+        val original = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val later = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val baseline = mockk<QRemoteConfig>()
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        fixture.read(original)
+        fixture.manager.invalidateRemoteConfigsCache()
+        pcm.identify("next")
+        fixture.links.getValue("next").onError(error)
+        pcm.identify("next")
+        fixture.links.getValue("next").onSuccess(fixture.uid)
+        fixture.gets.single().second.onSuccess(baseline)
+        verify(exactly = 1) { original.onSuccess(baseline) }
+        fixture.read(later)
+        assertEquals(2, fixture.gets.size)
+        fixture.gets.last().second.onError(error)
+        verify(exactly = 1) { later.onError(error) }
+        confirmVerified(original, later)
+    }
+
+    @Test
+    fun `failed identify settles the invalidated baseline that arrived before the failure`() =
+        checkInvalidationFailure(responseFirst = true)
+
+    @Test
+    fun `failed identify settles the invalidated baseline that arrives after the failure`() =
+        checkInvalidationFailure(responseFirst = false)
+
+    private fun checkInvalidationFailure(responseFirst: Boolean) {
+        val fixture = IdentityFixture()
+        val results = mutableListOf<Any>()
+        val subsequent = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val deferred = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val baseline = mockk<QRemoteConfig>()
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        fixture.read(object : QonversionRemoteConfigCallback {
+            override fun onSuccess(remoteConfig: QRemoteConfig) {
+                results.add(remoteConfig)
+                fixture.read(subsequent) // Must not inherit the consumed baseline.
+            }
+            override fun onError(error: QonversionError) { results.add(error) }
+        })
+        fixture.manager.invalidateRemoteConfigsCache()
+        pcm.identify("next")
+        fixture.read(deferred)
+        if (responseFirst) fixture.gets.first().second.onSuccess(baseline)
+        fixture.links.getValue("next").onError(error)
+        if (!responseFirst) fixture.gets.first().second.onSuccess(baseline)
+        assertEquals(listOf(baseline), results)
+        verify(exactly = 1) { deferred.onError(error) }
+        // Retry the same identity; the subsequent read belongs to that attempt.
+        pcm.identify("next")
+        fixture.links.getValue("next").onSuccess(fixture.uid)
+        assertEquals(2, fixture.gets.size)
+        fixture.gets.last().second.onError(error)
+        verify(exactly = 1) { subsequent.onError(error) }
+        confirmVerified(deferred, subsequent)
     }
 
     @Test
@@ -486,6 +1020,7 @@ internal class QProductCenterManagerIdentifyContractTest {
             shadowOf(Looper.getMainLooper()).idle()
         } else {
             resolve()
+            shadowOf(Looper.getMainLooper()).idle()
         }
         assertEquals(initial + (if (deferred) 1 else 0), gets.size)
         read("joined")

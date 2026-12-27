@@ -609,7 +609,7 @@ internal class QRemoteConfigManagerTest {
     }
 
     @Test
-    fun `an invalidated response during a user change leaves no retry baseline`() {
+    fun `an invalidated response waits for identity failure and leaves no retry baseline`() {
         // The original evaluation belongs to its reader and cannot be retried
         // via a queue that may later be served for another UID.
         userStateProvider.stable = true
@@ -626,10 +626,11 @@ internal class QRemoteConfigManagerTest {
         userStateProvider.stable = false
         val original = mockk<QRemoteConfig>(relaxed = true)
         serviceCallbacks.first().onSuccess(original)
-        verify(exactly = 1) { loadCallback.onSuccess(original) }
+        verify(exactly = 0) { loadCallback.onSuccess(any()) }
         assertTrue(pendingSingles().isEmpty())
         manager.userChangingRequestFailedWithError(QonversionError(QonversionErrorCode.BackendError))
         shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { loadCallback.onSuccess(original) }
 
         // when - the user stabilises and a later load for the same key fails
         userStateProvider.stable = true
@@ -641,6 +642,129 @@ internal class QRemoteConfigManagerTest {
         // then - the error surfaces, not the stashed baseline
         verify(exactly = 1) { lateCallback.onError(any()) }
         verify(exactly = 0) { lateCallback.onSuccess(any()) }
+    }
+
+    @Test
+    fun `an invalidated GET suspended during instability shares one retry and its baseline`() =
+        checkSuspendedRetry(failRetry = true)
+
+    @Test
+    fun `a suspended invalidated GET shares one successful retry and clears baseline before reentry`() =
+        checkSuspendedRetry(failRetry = false)
+
+    private fun checkSuspendedRetry(failRetry: Boolean) {
+        startOverlappingLoads()
+        val gets = mutableListOf<QonversionRemoteConfigCallback>()
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(gets)) } just runs
+        val baseline = evaluation("ctx")
+        val fresh = evaluation("ctx")
+        val replies = mutableListOf<Any>()
+        val afterCompletion = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val deferred = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val joined = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        manager.loadRemoteConfig("ctx", object : QonversionRemoteConfigCallback {
+            override fun onSuccess(remoteConfig: QRemoteConfig) {
+                replies.add(remoteConfig)
+                manager.invalidateRemoteConfigsCache()
+                manager.loadRemoteConfig("ctx", afterCompletion)
+            }
+            override fun onError(error: QonversionError) { replies.add(error) }
+        })
+        manager.invalidateRemoteConfigsCache()
+        userStateProvider.stable = false
+        gets.single().onSuccess(baseline)
+        assertTrue(replies.isEmpty())
+        assertTrue(pendingSingles().isEmpty())
+        manager.loadRemoteConfig("ctx", deferred)
+        userStateProvider.stable = true
+        manager.handlePendingRequests()
+        assertEquals(2, gets.size)
+        manager.loadRemoteConfig("ctx", joined)
+        assertEquals(2, gets.size)
+        if (failRetry) gets.last().onError(QonversionError(QonversionErrorCode.ApiRateLimitExceeded))
+        else gets.last().onSuccess(fresh)
+        val expected = if (failRetry) baseline else fresh
+        assertEquals(listOf(expected), replies)
+        verify(exactly = 1) { deferred.onSuccess(expected) }
+        verify(exactly = 1) { joined.onSuccess(expected) }
+        assertEquals(3, gets.size)
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        gets.last().onError(error)
+        verify(exactly = 1) { afterCompletion.onError(error) }
+        assertEquals(null, loadingStates()["ctx"]?.retryBaseline)
+        assertEquals(false, loadingStates()["ctx"]?.isInProgress)
+    }
+
+    @Test
+    fun `main replay before a posted failure settles the suspended evaluation without retrying`() {
+        startOverlappingLoads()
+        val gets = mutableListOf<QonversionRemoteConfigCallback>()
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(gets)) } just runs
+        val original = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val deferred = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val baseline = evaluation("ctx")
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        manager.loadRemoteConfig("ctx", original)
+        manager.invalidateRemoteConfigsCache()
+        manager.beginIdentityChange()
+        userStateProvider.stable = false
+        manager.loadRemoteConfig("ctx", deferred)
+        gets.single().onSuccess(baseline)
+        val failureHandler = manager.identityRelaunchFailureHandler()
+        val task = Thread { failureHandler(error) }
+        task.start()
+        task.join()
+        userStateProvider.stable = true
+        // Model a synchronous main-thread read/replay ahead of the posted failure.
+        manager.handlePendingRequests()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, gets.size)
+        verify(exactly = 1) { original.onSuccess(baseline) }
+        verify(exactly = 1) { deferred.onError(error) }
+        assertEquals(null, loadingStates()["ctx"]?.retryBaseline)
+        assertEquals(false, loadingStates()["ctx"]?.isInProgress)
+    }
+
+    @Test
+    fun `single snapshots the user map after checking stability`() = checkSnapshotAfterStability(0)
+
+    @Test
+    fun `selected list snapshots the user map after checking stability`() = checkSnapshotAfterStability(1)
+
+    @Test
+    fun `full list snapshots the user map after checking stability`() = checkSnapshotAfterStability(2)
+
+    private fun checkSnapshotAfterStability(kind: Int) {
+        startOverlappingLoads()
+        val config = mockk<InternalConfig>(relaxed = true)
+        var uid = "old"
+        every { config.uid } answers { uid }
+        manager = QRemoteConfigManager(mockRemoteConfigService, mockFallbacksService, config)
+        manager.userPropertiesManager = mockUserPropertiesManager
+        loadingStates()["ctx"] = QRemoteConfigManager.LoadingState(loadedConfig = evaluation("ctx"))
+        manager.userStateProvider = object : UserStateProvider {
+            override val isUserStable: Boolean
+                get() {
+                    // Finish publication exactly while the reader checks the gate.
+                    uid = "new"
+                    manager.onUserUpdate()
+                    return true
+                }
+        }
+        val single = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val list = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+        when (kind) {
+            0 -> manager.loadRemoteConfig("ctx", single)
+            1 -> manager.loadRemoteConfigList(listOf("ctx"), false, list)
+            else -> manager.loadRemoteConfigList(list)
+        }
+        verify(exactly = 0) { single.onSuccess(any()) }
+        verify(exactly = 0) { list.onSuccess(any()) }
+        when (kind) {
+            0 -> verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfig("new", "ctx", any()) }
+            1 -> verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfigs("new", listOf("ctx"), false, any()) }
+            else -> verify(exactly = 1) { mockRemoteConfigService.loadRemoteConfigs("new", any()) }
+        }
     }
 
     @Test
@@ -1129,11 +1253,12 @@ internal class QRemoteConfigManagerTest {
         assertTrue(loadingStates().isEmpty())
     }
 
-    private fun pendingSingles() =
-        manager.getPrivateField<Map<String?, List<QonversionRemoteConfigCallback>>>("pendingSingles")
+    private fun pendingReads() =
+        manager.getPrivateField<QRemoteConfigManager.PendingReads>("pendingReads").batch
 
-    private fun listRequests() =
-        manager.getPrivateField<List<*>>("listRequests")
+    private fun pendingSingles() = pendingReads().singles
+
+    private fun listRequests() = pendingReads().lists
 
     private fun loadingStates() =
         manager.getPrivateField<MutableMap<String?, QRemoteConfigManager.LoadingState>>("loadingStates")
