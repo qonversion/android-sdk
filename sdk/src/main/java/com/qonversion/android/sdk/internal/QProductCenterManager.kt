@@ -86,9 +86,12 @@ internal class QProductCenterManager internal constructor(
     private var purchasingCallbacks = mutableMapOf<String, QonversionPurchaseCallback>()
     private var restoreCallbacks = mutableListOf<QonversionEntitlementsCallback>()
 
+    @Volatile
     private var processingPartnersIdentityId: String? = null
+    @Volatile
     private var pendingPartnersIdentityId: String? = null
     private var pendingIdentityCallbacks = mutableMapOf<String, MutableList<QonversionUserCallback>>()
+    @Volatile
     private var unhandledLogoutAvailable: Boolean = false
 
     private var installDate: Long = 0
@@ -129,9 +132,24 @@ internal class QProductCenterManager internal constructor(
     }
 
     fun launch(requestTrigger: RequestTrigger, callback: QonversionLaunchCallback? = null) {
-        val launchCallback: QonversionLaunchCallback = getLaunchCallback(callback)
+        val failureHandler = if (requestTrigger == RequestTrigger.Identify) {
+            remoteConfigManager.identityRelaunchFailureHandler()
+        } else null
+        launch(requestTrigger, callback, failureHandler)
+    }
+
+    private fun launch(
+        requestTrigger: RequestTrigger,
+        callback: QonversionLaunchCallback?,
+        identityFailureHandler: ((QonversionError) -> Unit)?,
+        resolvedIdentity: String? = null
+    ) {
+        val launchCallback = getLaunchCallback(callback, identityFailureHandler)
         launchError = null
         launchResultCache.resetSessionCache()
+        // The new UID and map are visible and the launch now gates reads. Release
+        // Identify before init can synchronously reject and deliver its own error.
+        if (resolvedIdentity != null) finishIdentityPublication(resolvedIdentity)
 
         if (!internalConfig.primaryConfig.isKidsMode) {
             val adProvider = AdvertisingProvider()
@@ -185,7 +203,9 @@ internal class QProductCenterManager internal constructor(
 
         unhandledLogoutAvailable = false
 
+        val continuing = pendingPartnersIdentityId == identityId
         pendingPartnersIdentityId = identityId
+        val transition = remoteConfigManager.beginIdentityChange(continuing)
         if (!isLaunchingFinished || isRestoreInProgress) {
             return
         }
@@ -195,14 +215,11 @@ internal class QProductCenterManager internal constructor(
         if (launchError != null) {
             val launchCallback = object : QonversionLaunchCallback {
                 override fun onSuccess(launchResult: QLaunchResult) {
-                    processIdentity(identityId)
+                    processIdentity(identityId, transition)
                 }
 
                 override fun onError(error: QonversionError) {
-                    processingPartnersIdentityId = null
-
-                    remoteConfigManager.userChangingRequestFailedWithError(error)
-                    executeEntitlementsBlock(error)
+                    failIdentity(identityId, transition, error)
                 }
             }
 
@@ -215,18 +232,33 @@ internal class QProductCenterManager internal constructor(
             )
             repository.init(initRequestData)
         } else {
-            processIdentity(identityId)
+            processIdentity(identityId, transition)
         }
     }
 
-    private fun processIdentity(identityId: String) {
+    private fun finishIdentityPublication(identityId: String) {
+        if (pendingPartnersIdentityId == identityId) pendingPartnersIdentityId = null
+        if (processingPartnersIdentityId == identityId) processingPartnersIdentityId = null
+    }
+
+    private fun failIdentity(
+        identityId: String,
+        transition: QRemoteConfigManager.IdentityTransition,
+        error: QonversionError
+    ) {
+        val callbacks = pendingIdentityCallbacks.remove(identityId).orEmpty()
+        val deliverReads = transition.prepareFailure(error)
+        if (processingPartnersIdentityId == identityId) processingPartnersIdentityId = null
+        executeEntitlementsBlock(error)
+        deliverReads()
+        callbacks.forEach { it.onError(error) }
+    }
+
+    private fun processIdentity(identityId: String, transition: QRemoteConfigManager.IdentityTransition) {
         val currentUserId = userInfoService.obtainUserId()
 
         identityManager.identify(identityId, object : IdentityManagerCallback {
             override fun onSuccess(qonversionUid: String) {
-                pendingPartnersIdentityId = null
-                processingPartnersIdentityId = null
-
                 if (currentUserId == qonversionUid) {
                     // The uid did not change, but the identity did — user
                     // properties and the external identity are now attached, so
@@ -238,6 +270,7 @@ internal class QProductCenterManager internal constructor(
                     // miss the cache, or queued completions would be served the
                     // pre-identify evaluation.
                     remoteConfigManager.invalidateRemoteConfigsCache()
+                    finishIdentityPublication(identityId)
                     handlePendingRequests()
                     fireIdentitySuccess(identityId)
                 } else {
@@ -252,17 +285,12 @@ internal class QProductCenterManager internal constructor(
                         override fun onError(error: QonversionError) {
                             fireIdentityError(identityId, error)
                         }
-                    })
+                    }, transition.relaunchFailureHandler(), identityId)
                 }
             }
 
             override fun onError(error: QonversionError) {
-                processingPartnersIdentityId = null
-
-                executeEntitlementsBlock(error)
-                remoteConfigManager.userChangingRequestFailedWithError(error)
-
-                fireIdentityError(identityId, error)
+                failIdentity(identityId, transition, error)
             }
         })
     }
@@ -472,13 +500,13 @@ internal class QProductCenterManager internal constructor(
         val isLogoutNeeded = identityManager.logoutIfNeeded()
 
         if (isLogoutNeeded) {
-            remoteConfigManager.onUserUpdate()
             launchResultCache.clearPermissionsCache()
-
+            // Publish the empty Remote Config map only after installing the new uid.
+            // A concurrent reader must not populate that map with the signed-in user's data.
+            internalConfig.uid = userInfoService.obtainUserId()
             unhandledLogoutAvailable = true
-
-            val userId = userInfoService.obtainUserId()
-            internalConfig.uid = userId
+            remoteConfigManager.beginIdentityChange()
+            remoteConfigManager.onUserUpdate()
         }
     }
 
@@ -800,7 +828,10 @@ internal class QProductCenterManager internal constructor(
         }
     }
 
-    private fun getLaunchCallback(callback: QonversionLaunchCallback?): QonversionLaunchCallback {
+    private fun getLaunchCallback(
+        callback: QonversionLaunchCallback?,
+        failDeferredReads: ((QonversionError) -> Unit)?
+    ): QonversionLaunchCallback {
         return object : QonversionLaunchCallback {
             override fun onSuccess(launchResult: QLaunchResult) {
                 updateLaunchResult(launchResult)
@@ -825,6 +856,7 @@ internal class QProductCenterManager internal constructor(
 
             override fun onError(error: QonversionError) {
                 launchError = error
+                failDeferredReads?.invoke(error)
 
                 handlePendingRequests(error)
 
@@ -874,8 +906,11 @@ internal class QProductCenterManager internal constructor(
         } else if (unhandledLogoutAvailable) {
             handleLogout()
         } else {
+            // Commit RC admission before entitlement callbacks can re-enter Identify.
+            // Delivery still follows entitlements and stays on the RC main thread.
+            val deliverReads = remoteConfigManager.preparePendingRequests()
             executeEntitlementsBlock(lastError)
-            remoteConfigManager.handlePendingRequests()
+            deliverReads?.run()
         }
     }
 

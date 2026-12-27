@@ -19,15 +19,16 @@ internal interface QRepository {
 
     fun init(requestData: InitRequestData)
 
-    fun remoteConfig(contextKey: String?, callback: QonversionRemoteConfigCallback)
+    fun remoteConfig(uid: String, contextKey: String?, callback: QonversionRemoteConfigCallback)
 
     fun remoteConfigList(
+        uid: String,
         contextKeys: List<String>,
         includeEmptyContextKey: Boolean,
         callback: QonversionRemoteConfigListCallback
     )
 
-    fun remoteConfigList(callback: QonversionRemoteConfigListCallback)
+    fun remoteConfigList(uid: String, callback: QonversionRemoteConfigListCallback)
 
     fun attachUserToExperiment(
         experimentId: String,
