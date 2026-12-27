@@ -19,6 +19,7 @@ import com.qonversion.android.sdk.listeners.QonversionRemoteConfigListCallback
 import com.qonversion.android.sdk.listeners.QonversionEmptyCallback
 import io.mockk.Called
 import io.mockk.clearAllMocks
+import io.mockk.confirmVerified
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -35,6 +36,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.Collections
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.O_MR1])
@@ -606,6 +609,132 @@ internal class QRemoteConfigManagerTest {
         // then - the error surfaces, not the stashed baseline
         verify(exactly = 1) { lateCallback.onError(any()) }
         verify(exactly = 0) { lateCallback.onSuccess(any()) }
+    }
+
+    @Test
+    fun `same UID recovery isolates an older successful GET arriving first`() =
+        checkFailureBoundary(oldFirst = true, oldFails = false, worker = false)
+
+    @Test
+    fun `same UID recovery isolates an older successful GET arriving last`() =
+        checkFailureBoundary(oldFirst = false, oldFails = false, worker = false)
+
+    @Test
+    fun `same UID recovery isolates an older failed GET arriving first`() =
+        checkFailureBoundary(oldFirst = true, oldFails = true, worker = false)
+
+    @Test
+    fun `same UID recovery isolates an older failed GET arriving last`() =
+        checkFailureBoundary(oldFirst = false, oldFails = true, worker = false)
+
+    @Test
+    fun `worker failure and recovery isolate the older GET in either reply order`() {
+        for (oldFirst in listOf(true, false)) {
+            for (oldFails in listOf(true, false)) {
+                setUp()
+                checkFailureBoundary(oldFirst, oldFails, worker = true)
+            }
+        }
+    }
+
+    private fun checkFailureBoundary(oldFirst: Boolean, oldFails: Boolean, worker: Boolean) {
+        val gets = mutableListOf<QonversionRemoteConfigCallback>()
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(gets)) } just runs
+        every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
+            firstArg<QonversionEmptyCallback?>()?.onComplete()
+        }
+        val results = mutableMapOf<String, MutableList<Any>>()
+        fun read(name: String) {
+            val replies = mutableListOf<Any>()
+            results[name] = replies
+            manager.loadRemoteConfig("ctx", object : QonversionRemoteConfigCallback {
+                override fun onSuccess(remoteConfig: QRemoteConfig) { replies.add(remoteConfig) }
+                override fun onError(error: QonversionError) { replies.add(error) }
+            })
+        }
+        val old = evaluation("ctx")
+        val fresh = evaluation("ctx")
+        val failure = QonversionError(QonversionErrorCode.BackendError)
+        userStateProvider.stable = true
+        read("original")
+        userStateProvider.stable = false
+        val failed = manager.beginIdentityChange()
+        fun publish(action: () -> Unit) {
+            if (worker) {
+                val task = FutureTask<Unit> { action() }
+                Thread(task).start()
+                task.get(10, TimeUnit.SECONDS)
+            } else action()
+        }
+        read("failed")
+        publish { failed.prepareFailure(failure).invoke() }
+        manager.beginIdentityChange()
+        // Both readers are queued before success; the worker's old failure is
+        // still posted and must not consume this fresh queue when main drains.
+        read("recovered")
+        publish {
+            manager.invalidateRemoteConfigsCache()
+            userStateProvider.stable = true
+            manager.handlePendingRequests()
+        }
+        read("joined")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("Recovery must not join the pre-failure GET", 2, gets.size)
+        fun oldReply() {
+            if (oldFails) gets.first().onError(failure) else gets.first().onSuccess(old)
+        }
+        if (oldFirst) oldReply()
+        assertTrue(results.getValue("recovered").isEmpty())
+        assertTrue(results.getValue("joined").isEmpty())
+        gets.last().onSuccess(fresh)
+        if (!oldFirst) oldReply()
+        read("cached")
+        assertEquals(2, gets.size)
+        assertEquals(listOf(if (oldFails) failure else old), results.getValue("original"))
+        assertEquals(listOf(failure), results.getValue("failed"))
+        for (name in listOf("recovered", "joined", "cached")) {
+            assertEquals(name, listOf(fresh), results.getValue(name))
+        }
+    }
+
+    @Test
+    fun `a posted failure retains suspended original readers when recovery replaces their key`() {
+        for (failureFirst in listOf(true, false)) {
+            setUp()
+            userStateProvider.stable = true
+            val gets = mutableListOf<QonversionRemoteConfigCallback>()
+            every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(gets)) } just runs
+            every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
+                firstArg<QonversionEmptyCallback?>()?.onComplete()
+            }
+            val original = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+            val recovered = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+            val baseline = evaluation("ctx")
+            val fresh = evaluation("ctx")
+            manager.loadRemoteConfig("ctx", original)
+            manager.invalidateRemoteConfigsCache()
+            val failed = manager.beginIdentityChange()
+            userStateProvider.stable = false
+            gets.single().onSuccess(baseline)
+            val deliverFailure = failed.prepareFailure(QonversionError(QonversionErrorCode.BackendError))
+            // Model a retry from the entitlement callback, before RC failure delivery.
+            manager.beginIdentityChange()
+            manager.loadRemoteConfig("ctx", recovered)
+            manager.invalidateRemoteConfigsCache()
+            userStateProvider.stable = true
+            manager.handlePendingRequests()
+            assertEquals(2, gets.size)
+            if (failureFirst) deliverFailure()
+            gets.last().onSuccess(fresh)
+            if (!failureFirst) deliverFailure()
+            verify(exactly = 1) { original.onSuccess(baseline) }
+            verify(exactly = 1) { recovered.onSuccess(fresh) }
+            confirmVerified(original, recovered)
+            val cached = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+            manager.loadRemoteConfig("ctx", cached)
+            verify(exactly = 1) { cached.onSuccess(fresh) }
+            assertEquals(2, gets.size)
+        }
     }
 
     @Test

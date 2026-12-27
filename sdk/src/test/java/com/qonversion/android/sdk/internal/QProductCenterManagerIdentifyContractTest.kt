@@ -8,6 +8,7 @@ import com.qonversion.android.sdk.dto.QRemoteConfig
 import com.qonversion.android.sdk.dto.QRemoteConfigList
 import com.qonversion.android.sdk.dto.QonversionError
 import com.qonversion.android.sdk.dto.QonversionErrorCode
+import com.qonversion.android.sdk.dto.entitlements.QEntitlement
 import com.qonversion.android.sdk.internal.api.Api
 import com.qonversion.android.sdk.internal.api.RateLimiter
 import com.qonversion.android.sdk.internal.api.RequestTrigger
@@ -714,6 +715,117 @@ internal class QProductCenterManagerIdentifyContractTest {
         replies.single().onSuccess(result)
         verify(exactly = 1) { list.onSuccess(result) }
         confirmVerified(list)
+    }
+
+    @Test
+    fun `entitlement reentry cannot supersede resolved singles on main`() =
+        checkEntitlementReentry(ReadKind.SINGLE, worker = false)
+
+    @Test
+    fun `entitlement reentry cannot supersede resolved selected lists on main`() =
+        checkEntitlementReentry(ReadKind.SELECTED, worker = false)
+
+    @Test
+    fun `entitlement reentry cannot supersede resolved full lists on main`() =
+        checkEntitlementReentry(ReadKind.ALL, worker = false)
+
+    @Test
+    fun `entitlement reentry cannot supersede resolved singles on a worker`() =
+        checkEntitlementReentry(ReadKind.SINGLE, worker = true)
+
+    @Test
+    fun `entitlement reentry cannot supersede resolved selected lists on a worker`() =
+        checkEntitlementReentry(ReadKind.SELECTED, worker = true)
+
+    @Test
+    fun `entitlement reentry cannot supersede resolved full lists on a worker`() =
+        checkEntitlementReentry(ReadKind.ALL, worker = true)
+
+    private fun checkEntitlementReentry(kind: ReadKind, worker: Boolean) {
+        for (changedUid in listOf(false, true)) {
+            for (nextFails in listOf(false, true)) {
+                setUp()
+                val fixture = IdentityFixture()
+                val expectedUid = if (changedUid) "uid_first" else fixture.uid
+                val events = mutableListOf<String>()
+                val results = mutableListOf<Any>()
+                val listGets = mutableListOf<Pair<String, QonversionRemoteConfigListCallback>>()
+                every { mockRepository.remoteConfigList(any(), listOf("offer"), false, any()) } answers {
+                    listGets.add(firstArg<String>() to lastArg())
+                    Unit
+                }
+                every { mockRepository.remoteConfigList(any(), any<QonversionRemoteConfigListCallback>()) } answers {
+                    listGets.add(firstArg<String>() to lastArg())
+                    Unit
+                }
+                val single = object : QonversionRemoteConfigCallback {
+                    override fun onSuccess(remoteConfig: QRemoteConfig) {
+                        events.add("remote config")
+                        results.add(remoteConfig)
+                    }
+                    override fun onError(error: QonversionError) { results.add(error) }
+                }
+                val list = object : QonversionRemoteConfigListCallback {
+                    override fun onSuccess(remoteConfigList: QRemoteConfigList) {
+                        single.onSuccess(remoteConfigList.remoteConfigs.single())
+                    }
+                    override fun onError(error: QonversionError) { single.onError(error) }
+                }
+                pcm.identify("first")
+                pcm.checkEntitlements(object : QonversionEntitlementsCallback {
+                    override fun onSuccess(entitlements: Map<String, QEntitlement>) {
+                        events.add("entitlements")
+                        pcm.identify("second")
+                    }
+                    override fun onError(error: QonversionError) { throw AssertionError(error) }
+                })
+                when (kind) {
+                    ReadKind.SINGLE -> fixture.read(single)
+                    ReadKind.SELECTED -> fixture.manager.loadRemoteConfigList(listOf("offer"), false, list)
+                    ReadKind.ALL -> fixture.manager.loadRemoteConfigList(list)
+                }
+                val resolve = {
+                    fixture.links.getValue("first").onSuccess(expectedUid)
+                    if (changedUid) fixture.launchSuccess()
+                }
+                if (worker) {
+                    val task = FutureTask<Unit> { resolve() }
+                    Thread(task).start()
+                    task.get(10, TimeUnit.SECONDS)
+                } else resolve()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue("The entitlement callback must re-enter Identify", fixture.links.containsKey("second"))
+                assertTrue("The first queue must not be superseded", results.isEmpty())
+                val requests = if (kind == ReadKind.SINGLE) fixture.gets.map { it.first } else listGets.map { it.first }
+                assertEquals(listOf(expectedUid), requests)
+                val fresh = mockk<QRemoteConfig>(relaxed = true)
+                every { fresh.source.contextKey } returns "offer"
+                if (kind == ReadKind.SINGLE) fixture.gets.single().second.onSuccess(fresh)
+                else listGets.single().second.onSuccess(QRemoteConfigList(listOf(fresh)))
+                assertEquals(listOf(fresh), results)
+                assertEquals(listOf("entitlements", "remote config"), events)
+
+                // The second operation retains its own queue and terminal decision.
+                val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+                fixture.read(next)
+                val error = QonversionError(QonversionErrorCode.BackendError)
+                if (nextFails) {
+                    fixture.links.getValue("second").onError(error)
+                    shadowOf(Looper.getMainLooper()).idle()
+                    verify(exactly = 1) { next.onError(error) }
+                } else {
+                    fixture.links.getValue("second").onSuccess("uid_second")
+                    fixture.launchSuccess()
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertEquals("uid_second", fixture.gets.last().first)
+                    val nextConfig = mockk<QRemoteConfig>()
+                    fixture.gets.last().second.onSuccess(nextConfig)
+                    verify(exactly = 1) { next.onSuccess(nextConfig) }
+                }
+                confirmVerified(next)
+                assertEquals(listOf(fresh), results)
+            }
+        }
     }
 
     @Test

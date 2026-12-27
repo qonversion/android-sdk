@@ -906,6 +906,9 @@ internal class QProductCenterManager internal constructor(
         } else if (unhandledLogoutAvailable) {
             handleLogout()
         } else {
+            // Commit RC admission before entitlement callbacks can re-enter Identify.
+            // Delivery still follows entitlements and stays on the RC main thread.
+            remoteConfigManager.preparePendingRequests()
             executeEntitlementsBlock(lastError)
             remoteConfigManager.handlePendingRequests()
         }
