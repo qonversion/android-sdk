@@ -741,6 +741,30 @@ internal class QProductCenterManagerIdentifyContractTest {
     fun `entitlement reentry cannot supersede resolved full lists on a worker`() =
         checkEntitlementReentry(ReadKind.ALL, worker = true)
 
+    @Test
+    fun `a nested entitlement check cannot release an outer batch before its listener returns`() {
+        val fixture = IdentityFixture()
+        val waiting = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val outer = mockk<QonversionEntitlementsCallback>()
+        val inner = mockk<QonversionEntitlementsCallback>(relaxed = true)
+        var early = -1
+        every { outer.onSuccess(any()) } answers {
+            pcm.checkEntitlements(inner)
+            early = fixture.gets.size
+        }
+        pcm.identify("first")
+        fixture.read(waiting)
+        pcm.checkEntitlements(outer)
+        fixture.links.getValue("first").onSuccess(fixture.uid)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { inner.onSuccess(any()) }
+        assertEquals("The outer listener has not returned yet", 0, early)
+        val fresh = mockk<QRemoteConfig>(relaxed = true)
+        fixture.gets.single().second.onSuccess(fresh)
+        verify(exactly = 1) { waiting.onSuccess(fresh) }
+        confirmVerified(waiting)
+    }
+
     private fun checkEntitlementReentry(kind: ReadKind, worker: Boolean) {
         for (changedUid in listOf(false, true)) {
             for (nextFails in listOf(false, true)) {
@@ -1213,6 +1237,8 @@ internal class QProductCenterManagerIdentifyContractTest {
             secondArg<IdentityManagerCallback>().onSuccess(sameUid)
         }
 
+        val deliverReads = mockk<Runnable>(relaxed = true)
+        every { mockRemoteConfigManager.preparePendingRequests() } returns deliverReads
         pcm.identify(newIdentity)
 
         verify(exactly = 0) { mockLaunchResultCacheWrapper.clearPermissionsCache() }
@@ -1227,7 +1253,8 @@ internal class QProductCenterManagerIdentifyContractTest {
         // pre-identify evaluation straight from the cache.
         verifyOrder {
             mockRemoteConfigManager.invalidateRemoteConfigsCache()
-            mockRemoteConfigManager.handlePendingRequests()
+            mockRemoteConfigManager.preparePendingRequests()
+            deliverReads.run()
         }
         verify(exactly = 1) { mockRemoteConfigManager.invalidateRemoteConfigsCache() }
         // ...and the destructive user-switch path must NOT fire on same-uid

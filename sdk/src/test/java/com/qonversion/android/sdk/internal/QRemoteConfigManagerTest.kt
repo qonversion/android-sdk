@@ -698,6 +698,91 @@ internal class QRemoteConfigManagerTest {
     }
 
     @Test
+    fun `failure during admission of an invalidated response cannot strand its original reader`() {
+        val gets = mutableListOf<QonversionRemoteConfigCallback>()
+        every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(gets)) } just runs
+        every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
+            firstArg<QonversionEmptyCallback?>()?.onComplete()
+        }
+        val original = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val recovered = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val baseline = evaluation("ctx")
+        val fresh = evaluation("ctx")
+        var cross: (() -> Unit)? = null
+        // Stop exactly at the last callback check before the old GET is parked.
+        val callbacks = object : ArrayList<QonversionRemoteConfigCallback>() {
+            override fun isEmpty(): Boolean {
+                val action = cross
+                cross = null
+                action?.invoke()
+                return super.isEmpty()
+            }
+        }
+        loadingStates()["ctx"] = QRemoteConfigManager.LoadingState(callbacks = callbacks)
+        userStateProvider.stable = true
+        manager.loadRemoteConfig("ctx", original)
+        manager.invalidateRemoteConfigsCache()
+        val change = manager.beginIdentityChange()
+        userStateProvider.stable = false
+        cross = {
+            val worker = FutureTask<Unit> {
+                change.prepareFailure(QonversionError(QonversionErrorCode.BackendError)).invoke()
+                manager.beginIdentityChange()
+            }
+            Thread(worker).start()
+            worker.get(10, TimeUnit.SECONDS)
+        }
+        gets.single().onSuccess(baseline)
+        assertTrue("The failure must cross admission", cross == null)
+        manager.loadRemoteConfig("ctx", recovered)
+        manager.invalidateRemoteConfigsCache()
+        userStateProvider.stable = true
+        manager.handlePendingRequests()
+        assertEquals(2, gets.size)
+        gets.last().onSuccess(fresh)
+        shadowOf(Looper.getMainLooper()).idle()
+        verify(exactly = 1) { original.onSuccess(baseline) }
+        verify(exactly = 1) { recovered.onSuccess(fresh) }
+        confirmVerified(original, recovered)
+    }
+
+    @Test
+    fun `a list started before failed Identify cannot populate the recovered cache`() {
+        for (all in listOf(false, true)) {
+            setUp()
+            val old = evaluation("ctx")
+            val fresh = evaluation("ctx")
+            val list = slot<QonversionRemoteConfigListCallback>()
+            val get = slot<QonversionRemoteConfigCallback>()
+            every { mockUserPropertiesManager.forceSendProperties(any()) } answers {
+                firstArg<QonversionEmptyCallback?>()?.onComplete()
+            }
+            every { mockRemoteConfigService.loadRemoteConfig(any(), "ctx", capture(get)) } just runs
+            every { mockRemoteConfigService.loadRemoteConfigs(any(), capture(list)) } just runs
+            every { mockRemoteConfigService.loadRemoteConfigs(any(), listOf("ctx"), false, capture(list)) } just runs
+            val previous = mockk<QonversionRemoteConfigListCallback>(relaxed = true)
+            val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+            userStateProvider.stable = true
+            if (all) manager.loadRemoteConfigList(previous)
+            else manager.loadRemoteConfigList(listOf("ctx"), false, previous)
+            userStateProvider.stable = false
+            manager.beginIdentityChange().prepareFailure(QonversionError(QonversionErrorCode.BackendError)).invoke()
+            manager.beginIdentityChange()
+            userStateProvider.stable = true
+            manager.handlePendingRequests()
+            // No explicit invalidation here. Only the failure boundary protects the cache.
+            val result = QRemoteConfigList(listOf(old))
+            list.captured.onSuccess(result)
+            manager.loadRemoteConfig("ctx", next)
+            assertTrue(get.isCaptured)
+            get.captured.onSuccess(fresh)
+            verify(exactly = 1) { previous.onSuccess(result) }
+            verify(exactly = 1) { next.onSuccess(fresh) }
+            confirmVerified(previous, next)
+        }
+    }
+
+    @Test
     fun `a posted failure retains suspended original readers when recovery replaces their key`() {
         for (failureFirst in listOf(true, false)) {
             setUp()

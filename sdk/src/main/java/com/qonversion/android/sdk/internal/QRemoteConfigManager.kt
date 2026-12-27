@@ -125,30 +125,25 @@ internal class QRemoteConfigManager @Inject constructor(
     private val invalidationGeneration = AtomicInteger(0)
     private val requestSequence = AtomicLong()
 
-    private data class ResolvedReads(val owner: PendingReads, val states: UserLoads)
-    // Reserve the decision on the publishing thread; consume the mutable batches on main.
-    private val resolvedReads = mutableListOf<ResolvedReads>()
-
-    fun preparePendingRequests() {
+    // Reserve on the publishing thread. Only this caller may deliver its batch,
+    // after its entitlement callbacks return, even if they re-enter the SDK.
+    fun preparePendingRequests(): Runnable? {
         val owner = pendingReads
         val states = loadingStates
-        if (!userStateProvider.isUserStable) return
-        synchronized(this) {
-            if (owner !== pendingReads || states !== loadingStates) return
-            resolvedReads.add(ResolvedReads(owner, states))
-            pendingReads = PendingReads(
-                identitySequence.incrementAndGet(), owner.error.get() != null && owner.identityChange
-            )
+        if (!userStateProvider.isUserStable) return null
+        return synchronized(this) {
+            if (owner !== pendingReads || states !== loadingStates) {
+                null
+            } else {
+                pendingReads = PendingReads(
+                    identitySequence.incrementAndGet(), owner.error.get() != null && owner.identityChange
+                )
+                Runnable { postToMainThread { deliverPendingReads(owner, states) } }
+            }
         }
     }
 
-    fun handlePendingRequests() = postToMainThread {
-        preparePendingRequests()
-        val resolved = synchronized(this) {
-            resolvedReads.toList().also { resolvedReads.clear() }
-        }
-        resolved.forEach { (owner, states) -> deliverPendingReads(owner, states) }
-    }
+    fun handlePendingRequests() = postToMainThread { preparePendingRequests()?.run() }
 
     private fun deliverPendingReads(owner: PendingReads, states: UserLoads) {
         val error = owner.error.get()
@@ -290,9 +285,11 @@ internal class QRemoteConfigManager @Inject constructor(
     }
 
     private fun loadSingleOnMain(contextKey: String?, readers: List<QonversionRemoteConfigCallback>) {
+        // A worker may reserve the current batch during the stability check.
+        val owner = pendingReads
         if (!userStateProvider.isUserStable) {
             if (readers.isNotEmpty()) {
-                pendingReads.batch.singles.getOrPut(contextKey) { mutableListOf() }.addAll(readers)
+                owner.batch.singles.getOrPut(contextKey) { mutableListOf() }.addAll(readers)
             }
             return
         }
@@ -374,13 +371,16 @@ internal class QRemoteConfigManager @Inject constructor(
                             return
                         }
 
+                        // A worker can publish failure and start a retry while we
+                        // inspect the callbacks. Never park on that newer queue.
+                        val owner = pendingReads
                         val stable = userStateProvider.isUserStable
                         if (loadingStates === states &&
                             states.identityFailureGeneration.get() == identityFailureAtStart &&
                             loadingState.callbacks.isNotEmpty()
                         ) {
                             loadingState.retryBaseline = remoteConfig
-                            loadingState.awaitingIdentity = pendingReads
+                            loadingState.awaitingIdentity = owner
                             if (stable) resumeInvalidatedLoad(states, contextKey, loadingState)
                             return
                         }
@@ -423,15 +423,15 @@ internal class QRemoteConfigManager @Inject constructor(
 
     private fun resumeInvalidatedLoad(states: UserLoads, key: String?, state: LoadingState) {
         val stable = userStateProvider.isUserStable
-        if (loadingStates !== states) {
-            takeWaitingEvaluations(states).forEach { it() }
-            return
+        when {
+            loadingStates !== states -> takeWaitingEvaluations(states).forEach { it() }
+            state.identityFailureGeneration != states.identityFailureGeneration.get() ->
+                takeWaitingEvaluation(state).invoke()
+            stable -> resumeCurrentLoad(states, key, state)
         }
-        if (state.identityFailureGeneration != states.identityFailureGeneration.get()) {
-            takeWaitingEvaluation(state).invoke()
-            return
-        }
-        if (!stable) return
+    }
+
+    private fun resumeCurrentLoad(states: UserLoads, key: String?, state: LoadingState) {
         val generation = invalidationGeneration.get()
         state.awaitingIdentity = null
         if (state.callbacks.isNotEmpty() && state.reissuedForGeneration != generation) {
@@ -476,9 +476,9 @@ internal class QRemoteConfigManager @Inject constructor(
     }
 
     private fun loadListOnMain(request: ListRequestData, resolved: UserLoads? = null) {
+        val owner = pendingReads
         val stable = resolved != null || userStateProvider.isUserStable
         val states = resolved ?: loadingStates
-        val owner = pendingReads
         val (callback, contextKeys, includeDefault) = request
         // Preserve the warm-list fast path during ordinary launches, but never
         // read the previous user's cache while Identify or Logout is pending.
