@@ -1,26 +1,34 @@
 package com.qonversion.android.sdk.internal
 
 import android.app.Application
-import com.android.billingclient.api.Purchase
 import android.os.Build
+import com.android.billingclient.api.Purchase
+import com.qonversion.android.sdk.dto.QRemoteConfig
 import com.qonversion.android.sdk.dto.QonversionError
 import com.qonversion.android.sdk.dto.QonversionErrorCode
 import com.qonversion.android.sdk.internal.api.RequestTrigger
 import com.qonversion.android.sdk.internal.billing.QonversionBillingService
 import com.qonversion.android.sdk.internal.dto.QLaunchResult
+import com.qonversion.android.sdk.internal.dto.request.data.InitRequestData
 import com.qonversion.android.sdk.internal.logger.Logger
 import com.qonversion.android.sdk.internal.provider.AppStateProvider
 import com.qonversion.android.sdk.internal.repository.QRepository
+import com.qonversion.android.sdk.internal.services.QRemoteConfigService
 import com.qonversion.android.sdk.internal.services.QUserInfoService
 import com.qonversion.android.sdk.internal.storage.LaunchResultCacheWrapper
 import com.qonversion.android.sdk.internal.storage.PurchasesCache
+import com.qonversion.android.sdk.listeners.QonversionEmptyCallback
+import com.qonversion.android.sdk.listeners.QonversionRemoteConfigCallback
 import io.mockk.*
+import java.util.Date
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.util.Date
 
 /**
  * Contract tests for [QProductCenterManager.identify].
@@ -89,7 +97,11 @@ internal class QProductCenterManagerIdentifyContractTest {
             lambda<(List<Purchase>) -> Unit>().captured.invoke(emptyList())
         }
 
-        pcm = QProductCenterManager(
+        pcm = productCenter(mockRemoteConfigManager)
+    }
+
+    private fun productCenter(manager: QRemoteConfigManager) =
+        QProductCenterManager(
             mockContext,
             mockRepository,
             mockLogger,
@@ -100,9 +112,126 @@ internal class QProductCenterManagerIdentifyContractTest {
             mockIdentityManager,
             mockConfig,
             mockAppStateProvider,
-            mockRemoteConfigManager
-        )
-        pcm.billingService = mockBillingService
+            manager
+        ).also { it.billingService = mockBillingService }
+
+    @Test
+    fun `two reads queued during identify survive a uid change and share one GET`() =
+        checkSwitch(Reply.NO_LOAD)
+
+    @Test
+    fun `the old evaluation arriving during identify goes only to the initial caller`() =
+        checkSwitch(Reply.DURING)
+
+    @Test
+    fun `the old evaluation arriving first after a uid change cannot drain the new GET`() =
+        checkSwitch(Reply.OLD_FIRST)
+
+    @Test
+    fun `a late error for the old user cannot fail reads for the new user`() =
+        checkSwitch(Reply.OLD_ERROR)
+
+    @Test
+    fun `a late success after the new reply still completes the original caller once`() =
+        checkSwitch(Reply.NEW_FIRST)
+
+    @Test
+    fun `a failed identify ends only the deferred read while the default GET completes normally`() {
+        val get = slot<QonversionRemoteConfigCallback>()
+        val link = slot<IdentityManagerCallback>()
+        every { mockUserInfoService.obtainUserId() } returns "uid_initial"
+        every { mockIdentityManager.identify("new", capture(link)) } just runs
+        every { mockRepository.remoteConfig(null, capture(get)) } just runs
+        val properties = mockk<QUserPropertiesManager>()
+        every { properties.forceSendProperties(any()) } answers {
+            firstArg<QonversionEmptyCallback?>()?.onComplete()
+        }
+        val manager = QRemoteConfigManager(QRemoteConfigService(mockRepository), mockk(relaxed = true))
+        manager.userPropertiesManager = properties
+        pcm = productCenter(manager)
+        manager.userStateProvider = pcm
+
+        val original = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val deferred = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        manager.loadRemoteConfig(null, original)
+        pcm.identify("new")
+        manager.loadRemoteConfig(null, deferred)
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        link.captured.onError(error)
+        verify { original wasNot Called }
+        verify(exactly = 1) { deferred.onError(error) }
+
+        val config = mockk<QRemoteConfig>()
+        get.captured.onSuccess(config)
+        verify(exactly = 1) { mockRepository.remoteConfig(null, any()) }
+        verify(exactly = 1) { original.onSuccess(config) }
+        confirmVerified(original, deferred)
+    }
+
+    private enum class Reply { NO_LOAD, DURING, OLD_FIRST, OLD_ERROR, NEW_FIRST }
+
+    private fun checkSwitch(order: Reply) {
+        val gets = mutableListOf<QonversionRemoteConfigCallback>()
+        val link = slot<IdentityManagerCallback>()
+        val launch = slot<InitRequestData>()
+        every { mockUserInfoService.obtainUserId() } returns "uid_initial"
+        every { mockIdentityManager.identify("new", capture(link)) } just runs
+        every { mockRepository.init(capture(launch)) } just runs
+        every { mockRepository.remoteConfig("offer", capture(gets)) } just runs
+        val properties = mockk<QUserPropertiesManager>()
+        every { properties.forceSendProperties(any()) } answers {
+            firstArg<QonversionEmptyCallback?>()?.onComplete()
+        }
+        val manager = QRemoteConfigManager(QRemoteConfigService(mockRepository), mockk(relaxed = true))
+        manager.userPropertiesManager = properties
+        pcm = productCenter(manager)
+        manager.userStateProvider = pcm
+
+        val old = mockk<QRemoteConfig>()
+        val fresh = mockk<QRemoteConfig>()
+        val error = QonversionError(QonversionErrorCode.BackendError)
+        val results = mutableMapOf<String, MutableList<Any>>()
+        fun read(name: String) {
+            val replies = mutableListOf<Any>()
+            results[name] = replies
+            manager.loadRemoteConfig("offer", object : QonversionRemoteConfigCallback {
+                override fun onSuccess(remoteConfig: QRemoteConfig) { replies.add(remoteConfig) }
+                override fun onError(error: QonversionError) { replies.add(error) }
+            })
+        }
+
+        val initial = if (order == Reply.NO_LOAD) 0 else 1
+        if (initial == 1) read("first")
+        pcm.identify("new")
+        val deferred = order == Reply.NO_LOAD || order == Reply.DURING
+        if (deferred) {
+            read("one")
+            read("two")
+        }
+        assertEquals(initial, gets.size)
+        if (order == Reply.DURING) gets.first().onSuccess(old)
+        if (deferred) assertTrue(results.getValue("one").isEmpty() && results.getValue("two").isEmpty())
+
+        link.captured.onSuccess("uid_changed")
+        launch.captured.callback!!.onSuccess(QLaunchResult("uid_changed", Date(), offerings = null))
+        assertEquals(initial + (if (deferred) 1 else 0), gets.size)
+        read("joined")
+        assertEquals(initial + 1, gets.size)
+        if (order == Reply.OLD_FIRST) gets.first().onSuccess(old)
+        if (order == Reply.OLD_ERROR) gets.first().onError(error)
+        assertTrue(results.getValue("joined").isEmpty())
+        gets.last().onSuccess(fresh)
+        if (order == Reply.NEW_FIRST) gets.first().onSuccess(old)
+        read("cached")
+
+        assertEquals(initial + 1, gets.size)
+        if (initial == 1) {
+            val first = results.getValue("first").single()
+            assertSame(if (order == Reply.OLD_ERROR) error else old, first)
+        }
+        for (name in results.keys - "first") {
+            assertSame(fresh, results.getValue(name).single())
+        }
     }
 
     /**

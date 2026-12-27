@@ -76,22 +76,16 @@ internal class QRemoteConfigManagerTest {
     }
 
     @Test
-    fun `loadRemoteConfig from a background thread defers the loadingStates mutation to the main thread`() {
-        // given - the user is not stable, so loadRemoteConfig registers a new loading state
+    fun `loadRemoteConfig from a background thread defers the pending read to the main thread`() {
         userStateProvider.stable = false
-
-        // when - invoked from a non-main thread with a not-yet-cached context key
-        val backgroundThread = Thread { manager.loadRemoteConfig("ctx", null) }
+        val reader = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val backgroundThread = Thread { manager.loadRemoteConfig("ctx", reader) }
         backgroundThread.start()
         backgroundThread.join()
 
-        // then - the map mutation was posted to the main looper, not applied on the
-        // background thread
-        assertEquals(0, loadingStates().size)
-
-        // and once the main looper runs, the loading state is registered on the main thread
+        assertTrue(pendingSingles().isEmpty())
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(1, loadingStates().size)
+        assertEquals(listOf(reader), pendingSingles()["ctx"])
     }
 
     @Test
@@ -165,10 +159,11 @@ internal class QRemoteConfigManagerTest {
 
     @Test
     fun `concurrent loadRemoteConfig and userChangingRequestFailedWithError do not throw`() {
-        // Guards the loadingStates MAP race: userChangingRequestFailedWithError iterates
-        // loadingStates.keys on the main thread while loadRemoteConfig registers brand-new
-        // keys. Confinement serialises both onto the main thread, so the structural
-        // modification can no longer collide with the iteration.
+        // A new key may be queued while the previous batch is being failed.
+        val reader = object : QonversionRemoteConfigCallback {
+            override fun onSuccess(remoteConfig: QRemoteConfig) = Unit
+            override fun onError(error: QonversionError) = Unit
+        }
         userStateProvider.stable = false
         val error = QonversionError(QonversionErrorCode.Unknown)
         val errors = Collections.synchronizedList(mutableListOf<Throwable>())
@@ -176,7 +171,7 @@ internal class QRemoteConfigManagerTest {
 
         val adder = Thread {
             try {
-                repeat(iterations) { i -> manager.loadRemoteConfig("ctx_$i", null) }
+                repeat(iterations) { i -> manager.loadRemoteConfig("ctx_$i", reader) }
             } catch (t: Throwable) {
                 errors.add(t)
             }
@@ -200,38 +195,29 @@ internal class QRemoteConfigManagerTest {
 
     @Test
     fun `userChangingRequestFailedWithError does not throw when a callback re-enters loadRemoteConfig`() {
-        // Reentrant variant of SUP3-188. userChangingRequestFailedWithError iterates
-        // loadingStates.keys on the main thread and fires user callbacks. If a callback
-        // synchronously calls loadRemoteConfig for a brand-new key, that load runs inline
-        // (already on the main thread) and registers the key in loadingStates - a structural
-        // modification mid-iteration. Main-thread confinement cannot prevent this; only
-        // iterating a snapshot (keys.toList()) does.
+        // SUP3-188: re-enter on a new key and a pending key. Neither read belongs
+        // to the batch being failed, even when called inline on the main thread.
         userStateProvider.stable = false
         val error = QonversionError(QonversionErrorCode.Unknown)
-
-        val reentrantCallback = object : QonversionRemoteConfigCallback {
+        val next = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        val second = mockk<QonversionRemoteConfigCallback>(relaxed = true)
+        manager.loadRemoteConfig("ctx0", object : QonversionRemoteConfigCallback {
             override fun onSuccess(remoteConfig: QRemoteConfig) = Unit
             override fun onError(error: QonversionError) {
-                // re-enter with a not-yet-seen key, adding to loadingStates mid-iteration
-                manager.loadRemoteConfig("reentrant_key", null)
+                manager.loadRemoteConfig("reentrant_key", next)
+                manager.loadRemoteConfig("ctx1", next)
             }
-        }
-        val noopCallback = object : QonversionRemoteConfigCallback {
-            override fun onSuccess(remoteConfig: QRemoteConfig) = Unit
-            override fun onError(error: QonversionError) = Unit
-        }
-        // Two pre-existing keys: the structural add happens while processing the first, and
-        // the iterator must still advance to the second - which is where a live-keySet
-        // iteration would trip ConcurrentModificationException.
-        loadingStates()["ctx0"] = QRemoteConfigManager.LoadingState(callbacks = mutableListOf(reentrantCallback))
-        loadingStates()["ctx1"] = QRemoteConfigManager.LoadingState(callbacks = mutableListOf(noopCallback))
+        })
+        manager.loadRemoteConfig("ctx1", second)
 
-        // when - failing all in-flight requests on the main thread
         manager.userChangingRequestFailedWithError(error)
         shadowOf(Looper.getMainLooper()).idle()
 
-        // then - no ConcurrentModificationException, and the reentrant load registered its key
-        assertTrue(loadingStates().containsKey("reentrant_key"))
+        verify(exactly = 1) { second.onError(error) }
+        verify { next wasNot Called }
+        assertEquals(setOf("ctx1", "reentrant_key"), pendingSingles().keys)
+        manager.userChangingRequestFailedWithError(error)
+        verify(exactly = 2) { next.onError(error) }
     }
 
     @Test
@@ -1140,6 +1126,9 @@ internal class QRemoteConfigManagerTest {
         verify(exactly = 4) { mockRemoteConfigService.loadRemoteConfigs(any(), any(), any()) }
         assertTrue(loadingStates().isEmpty())
     }
+
+    private fun pendingSingles() =
+        manager.getPrivateField<Map<String?, List<QonversionRemoteConfigCallback>>>("pendingSingles")
 
     private fun listRequests() =
         manager.getPrivateField<List<*>>("listRequests")

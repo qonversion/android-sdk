@@ -78,6 +78,9 @@ internal class QRemoteConfigManager @Inject constructor(
 
     lateinit var userStateProvider: UserStateProvider
     private var loadingStates = mutableMapOf<String?, LoadingState>()
+    // A read made during an identity transition belongs to the resolved user. It must
+    // neither join an old GET nor disappear when onUserUpdate replaces loadingStates.
+    private var pendingSingles = mutableMapOf<String?, MutableList<QonversionRemoteConfigCallback>>()
     private val listRequests = mutableListOf<ListRequestData>()
     lateinit var userPropertiesManager: QUserPropertiesManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -93,8 +96,8 @@ internal class QRemoteConfigManager @Inject constructor(
     private val requestSequence = AtomicLong()
 
     fun handlePendingRequests() = postToMainThread {
-        loadingStates.filter { it.value.callbacks.isNotEmpty() }
-            .keys.forEach { contextKey -> loadRemoteConfig(contextKey, null) }
+        val singles = takePendingSingles()
+        singles.forEach { (key, callbacks) -> loadSingleOnMain(key, callbacks) }
 
         // Snapshot then clear before handling: clearing stops stale requests being
         // re-issued on every launch, and iterating the copy keeps a re-entrant add
@@ -110,19 +113,18 @@ internal class QRemoteConfigManager @Inject constructor(
         }
     }
 
+    private fun takePendingSingles(): Map<String?, List<QonversionRemoteConfigCallback>> {
+        val pending = pendingSingles
+        pendingSingles = mutableMapOf()
+        return pending
+    }
+
     fun userChangingRequestFailedWithError(error: QonversionError) = postToMainThread {
-        // Snapshot the keys: fireToCallbacks runs user callbacks, and a callback that
-        // re-enters loadRemoteConfig with a new key runs inline (already on the main thread)
-        // and registers that key in loadingStates. Iterating a copy keeps that re-entrant
-        // structural add from mutating the map mid-iteration. Main-thread confinement does
-        // not help here - the reentrancy is within a single thread.
-        loadingStates.keys.toList().forEach { key ->
-            // The only drain that bypasses the response handlers — consume
-            // the retry stash here too, or a leftover masks a later
-            // unrelated failure as a stale success.
-            loadingStates[key]?.retryBaseline = null
-            fireToCallbacks(key) { onError(error) }
-        }
+        // Only deferred singles were waiting for this transition. Active GETs retain their
+        // callbacks and any retry baseline until their own response arrives.
+        loadingStates.values.forEach { if (!it.isInProgress) it.retryBaseline = null }
+        val pending = takePendingSingles()
+        pending.values.forEach { callbacks -> callbacks.forEach { it.onError(error) } }
     }
 
     // Public cache invalidation seam (DEV-1236 B4): marks every cached config
@@ -140,13 +142,21 @@ internal class QRemoteConfigManager @Inject constructor(
         }
     }
 
-    // The explicit Unit is required: the re-issue path recurses into this
-    // function, and an inferred expression-body type would depend on itself.
     fun loadRemoteConfig(contextKey: String?, callback: QonversionRemoteConfigCallback?): Unit = postToMainThread {
+        loadSingleOnMain(contextKey, listOfNotNull(callback))
+    }
+
+    private fun loadSingleOnMain(contextKey: String?, readers: List<QonversionRemoteConfigCallback>) {
+        if (!userStateProvider.isUserStable) {
+            if (readers.isNotEmpty()) {
+                pendingSingles.getOrPut(contextKey) { mutableListOf() }.addAll(readers)
+            }
+            return
+        }
+
         loadingStates[contextKey]
             ?.takeIf { it.generation == invalidationGeneration.get() }
             ?.loadedConfig
-            ?.takeIf { userStateProvider.isUserStable }
             ?.let { cached ->
                 // The cached config is served as is, but properties set right
                 // before this call must still reach the server (parity with
@@ -173,23 +183,20 @@ internal class QRemoteConfigManager @Inject constructor(
                 queued.forEach { it.onSuccess(cached) }
                 // Identity, not equals: a host listener with value semantics
                 // (data class) must not suppress a distinct caller.
-                if (callback != null && queued.none { it === callback }) {
-                    callback.onSuccess(cached)
+                readers.forEach { reader ->
+                    if (queued.none { it === reader }) reader.onSuccess(cached)
                 }
-                return@postToMainThread
+                return
             }
 
         val loadingState = loadingStates[contextKey] ?: LoadingState()
         loadingStates[contextKey] = loadingState
 
-        callback?.let {
-            loadingState.callbacks.add(it)
-        }
+        loadingState.callbacks.addAll(readers)
+        if (!loadingState.isInProgress) startLoad(contextKey, loadingState)
+    }
 
-        if (!userStateProvider.isUserStable || loadingState.isInProgress) {
-            return@postToMainThread
-        }
-
+    private fun startLoad(contextKey: String?, loadingState: LoadingState) {
         loadingState.isInProgress = true
         loadingState.loadedConfig = null
         val generationAtStart = invalidationGeneration.get()
@@ -205,7 +212,7 @@ internal class QRemoteConfigManager @Inject constructor(
                         val currentGeneration = invalidationGeneration.get()
                         if (currentGeneration == generationAtStart) {
                             loadingState.cache(remoteConfig, generationAtStart, request)
-                            fireToCallbacks(contextKey) { onSuccess(remoteConfig) }
+                            loadingState.fireToCallbacks { onSuccess(remoteConfig) }
                             return
                         }
 
@@ -252,7 +259,7 @@ internal class QRemoteConfigManager @Inject constructor(
                             })
                             return
                         }
-                        fireToCallbacks(contextKey) { onSuccess(remoteConfig) }
+                        loadingState.fireToCallbacks { onSuccess(remoteConfig) }
                     }
 
                     override fun onError(error: QonversionError) {
@@ -281,8 +288,8 @@ internal class QRemoteConfigManager @Inject constructor(
                         // and the static bundled payload.
                         val result = baseline ?: bundledConfig
                         result?.let { config ->
-                            fireToCallbacks(contextKey) { onSuccess(config) }
-                        } ?: fireToCallbacks(contextKey) { onError(error) }
+                            loadingState.fireToCallbacks { onSuccess(config) }
+                        } ?: loadingState.fireToCallbacks { onError(error) }
                     }
                 })
             }
@@ -435,13 +442,12 @@ internal class QRemoteConfigManager @Inject constructor(
         }
     }
 
-    private fun fireToCallbacks(contextKey: String?, action: QonversionRemoteConfigCallback.() -> Unit) {
-        loadingStates[contextKey]?.let { loadingState ->
-            loadingState.isInProgress = false
-            val callbacks = loadingState.callbacks.toList()
-            loadingState.callbacks.clear()
-            callbacks.forEach { it.action() }
-        }
+    // The current map may already contain a different user's GET for this key.
+    private fun LoadingState.fireToCallbacks(action: QonversionRemoteConfigCallback.() -> Unit) {
+        isInProgress = false
+        val snapshot = callbacks.toList()
+        callbacks.clear()
+        snapshot.forEach { it.action() }
     }
 
     // Confines every access to the mutable loading/list state to the main thread, which
