@@ -244,10 +244,15 @@ interface Qonversion {
      *   targeting could have changed server-side.
      *
      * You do NOT need to call it after [identify] — the SDK invalidates the
-     * cache on identity changes automatically. You also do not need it to
-     * recover from a locally bundled fallback config — fallbacks are never
-     * cached, so the next call retries the network automatically. The screens
-     * shown by No-Code products are not affected by this method.
+     * cache on identity changes automatically. Returning a bundled fallback
+     * does not prevent the next call from trying the network again.
+     *
+     * The remote config manager keeps the result of its first attempt to
+     * load the fallback file, even if the file could not be read or parsed.
+     * This method does not reread the file when Android selects a different
+     * resource, for example after a switch to night mode.
+     *
+     * This method does not affect screens shown by No-Code products.
      *
      * Call it from the same thread you use for the other Qonversion calls
      * (typically the main thread). On Android this method is also safe to
